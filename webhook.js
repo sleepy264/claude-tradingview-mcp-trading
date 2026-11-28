@@ -238,6 +238,10 @@ const CONFIG = {
   // sem folga). Simulação de 68 trades (07-11 a 22-11): 0.75 deu +169 USDT face a 0,
   // sobretudo em trades que saíam junto da entrada e depois corriam; 0 = regra anterior.
   trailBeGapAtr:          parseFloat(process.env.TRAIL_BE_GAP_ATR   || "0.75"),
+  // Cada passo do ratchet fecha no máximo esta fração da distância entre o stop atual e
+  // o preço (1 = sem limite). Trava saltos de uma só vez como o do BTC 22-11 (56 092 →
+  // 58 267 num tick). Simulação de 121 trades: neutro (−48, sem os 2+2 extremos −9).
+  trailMaxStepFrac:       parseFloat(process.env.TRAIL_MAX_STEP_FRAC || "0.5"),
   // Guardas de posição manual. Em 60 dias (set–nov 2026) 15 viagens perderam $11 786 e
   // as outras 241 ganharam $3 621; as 15 tinham stop durante 0–2% do tempo, e 12 das 13
   // liquidações nunca tiveram stop. Todas as guardas de risco do bot viviam no caminho
@@ -1799,6 +1803,14 @@ const autoCommitEnabled = () => CONFIG.autoCommitGainPct > 0 || CONFIG.autoCommi
 // order already exists". O cancelReplace resolve as duas pontas — cancela e coloca numa
 // operação atómica, sem a janela sem stop que um cancelar-primeiro abriria.
 // STOP_ON_FAILURE: se o cancelamento falhar, não entra um segundo stop.
+// Um stop que o BOT pôs fora do ratchet (guarda do tecto, break-even do webhook "tp")
+// não é uma edição do utilizador: sem esta marca o ratchet lia-o como tal e passava a
+// respeitar a distância dele — a do tecto de perda chega a 25% do preço.
+function markBotStop(symbol, side, price) {
+  const r = ratchets[targetKey(symbol, side)];
+  if (r) { r.botSl = parseFloat(price); saveRatchets(); }
+}
+
 async function replaceStopLoss(symbol, pos, newSlPrice, oldOrderId) {
   const closeSide = pos.side === "Buy" ? "SELL" : "BUY";
   // Sem reduceOnly: a documentação proíbe combiná-lo com closePosition (e em hedge o
@@ -1896,11 +1908,15 @@ async function ratchetStops(positions) {
 
       // Âncora: primeira vez que vemos este SL, ou o utilizador mexeu nele na app.
       const tol    = Math.max(tickSize || 0, 1e-12) / 2;
-      const edited = rec && Math.abs(p.stopLoss - rec.sl) > tol;
+      const changed = rec && Math.abs(p.stopLoss - rec.sl) > tol;
+      // Mudou porque o bot o pôs (guarda, break-even)? Então não é escolha do utilizador:
+      // ancora como um stop novo e segue as regras normais.
+      const byBot  = changed && rec.botSl != null && Math.abs(p.stopLoss - rec.botSl) <= tol;
+      const edited = changed && !byBot;
       // Entrada diferente = reforço, ou posição fechada e reaberta entre dois ticks: o
       // melhor preço antigo já não é desta entrada.
       const reentered = rec && rec.avg != null && Math.abs(p.avgPrice - rec.avg) > Math.abs(rec.avg) * 1e-5;
-      if (!rec || edited || reentered) {
+      if (!rec || changed || reentered) {
         // A distância a manter é a que o UTILIZADOR escolheu — não o lucro que a posição
         // já tem. Ao ver o stop pela primeira vez (posição aberta à mão, estado perdido
         // num redeploy), o intervalo até ao preço ATUAL inclui todo o ganho acumulado:
@@ -1925,11 +1941,14 @@ async function ratchetStops(positions) {
         // para o break-even com o avanço que já existia antes da edição.
         // moved: melhor preço já usado para mover (ou à data da edição) — só um melhor
         // do que esse volta a mexer no stop. atr: fixo enquanto a entrada for a mesma.
-        const atr0 = (keep && rec.atr > 0) ? rec.atr : await ratchetAtr(p.symbol);
-        rec = { dist, sl: p.stopLoss, extreme, base: p.stopLoss, ref: start, moved: start, avg: p.avgPrice, atr: atr0 > 0 ? atr0 : null };
+        const atr0 = ((keep || byBot) && rec.atr > 0) ? rec.atr : await ratchetAtr(p.symbol);
+        // userDist: numa edição do utilizador, a distância que ele escolheu entre o stop e o
+        // melhor preço. A partir daí o stop só acompanha a essa distância — nunca mais perto.
+        rec = { dist, sl: p.stopLoss, extreme, base: p.stopLoss, ref: start, moved: start, avg: p.avgPrice, atr: atr0 > 0 ? atr0 : null,
+                userDist: keep ? byMark : null };
         ratchets[key] = rec;
         saveRatchets();
-        console.log(`  🪜 ${key}: SL ancorado em $${p.stopLoss} (distância $${dist.toFixed(8).replace(/\.?0+$/, "")}${edited ? ", editado na app" : ""})`);
+        console.log(`  🪜 ${key}: SL ancorado em $${p.stopLoss} (distância $${dist.toFixed(8).replace(/\.?0+$/, "")}${keep ? ", editado na app — respeita esta distância" : byBot ? ", colocado pelo bot" : ""})`);
         return;   // só ancora neste tick; move a partir do próximo
       }
 
@@ -1975,7 +1994,12 @@ async function ratchetStops(positions) {
       const atr   = rec.atr;
       let   phase = "dist";
       let   desiredNum;
-      if (atr > 0) {
+      if (rec.userDist > 0) {
+        // O utilizador escolheu a distância: acompanha o melhor preço a essa distância,
+        // sem break-even nem ATR. Para apertar, ele edita de novo.
+        phase = "user";
+        desiredNum = isLong ? rec.extreme - rec.userDist : rec.extreme + rec.userDist;
+      } else if (atr > 0) {
         // Break-even a sério: cobre a comissão de entrada e a de saída.
         const fees = await getCommissionRates();
         const rt   = (Number.isFinite(fees.maker) ? fees.maker : 0.0002) + (Number.isFinite(fees.taker) ? fees.taker : 0.0005);
@@ -2012,6 +2036,14 @@ async function ratchetStops(positions) {
       }
       const improves   = isLong ? desiredNum > p.stopLoss : desiredNum < p.stopLoss;
       if (!improves) return;   // sem extremo novo — o stop NÃO recua
+
+      // Passo máximo: no máximo K da distância entre o stop e o preço, por movimento.
+      let stepCapped = false;
+      const K = CONFIG.trailMaxStepFrac;
+      if (K > 0 && K < 1) {
+        const lim = p.stopLoss + K * (p.markPrice - p.stopLoss);
+        if (isLong ? desiredNum > lim : desiredNum < lim) { desiredNum = lim; stepCapped = true; }
+      }
 
       // O stop tem de ficar do lado protetor do preço atual. Com a marca de água
       // guardada o preço pode estar longe dela (retracção, reinício depois de um
@@ -2061,10 +2093,12 @@ async function ratchetStops(positions) {
       await sendTelegram(
         `🪜 <b>Bot v3 ${p.symbol}</b> ${isLong ? "LONG" : "SHORT"} — SL${parts.length ? " total" : ""} acompanhou o lucro\n` +
         `$${formatPrice(from, p.symbol)} → <b>$${newSl}</b> | preço $${formatPrice(p.markPrice, p.symbol)} | entrada $${formatPrice(p.avgPrice, p.symbol)}\n` +
-        (phase === "atr"  ? `🔒 Ganho travado — a seguir o melhor preço a ${CONFIG.trailRatchetAtr} × ATR ($${formatPrice(CONFIG.trailRatchetAtr * atr, p.symbol)})`
+        (phase === "user" ? `📏 A tua distância: $${formatPrice(rec.userDist, p.symbol)} do melhor preço ($${formatPrice(rec.extreme, p.symbol)})`
+        : phase === "atr"  ? `🔒 Ganho travado — a seguir o melhor preço a ${CONFIG.trailRatchetAtr} × ATR ($${formatPrice(CONFIG.trailRatchetAtr * atr, p.symbol)})`
         : phase === "be"  ? `🟰 Stop no break-even (cobre as comissões)`
         : phase === "toBe" ? `⏩ A caminho do break-even — chega lá com +${CONFIG.trailBeAtr} × ATR a favor`
         : locked ? `🔒 Stop já em lucro — ganho travado` : `Ainda do lado da perda (falta $${Math.abs(rec.sl - p.avgPrice).toFixed(8).replace(/\.?0+$/, "")} para breakeven)`) +
+        (stepCapped ? `\n🐢 Passo limitado a ${Math.round(K * 100)}% da distância ao preço` : "") +
         valTxt + partTxt
       );
     } catch (e) {
@@ -2198,6 +2232,7 @@ async function guardPositions(positions) {
       if (CONFIG.guardAutoStop && !pastIt && !symbolBusy(p.symbol) && !nonCryptoBlocked(p.symbol)) {
         try {
           await withSymbolLock(p.symbol, () => replaceStopLoss(p.symbol, p, stopStr, null));
+          markBotStop(p.symbol, p.side, stopStr);
           placed = stopStr;
         } catch (e) { placeErr = e.message; }
       }
@@ -3814,6 +3849,7 @@ async function setBreakEvenStop(symbol, entryPrice, side = null) {
   const pos = await getOpenPosition(symbol, side);
   if (!pos) throw new Error("Sem posição aberta para mover o SL");
   await replaceStopLoss(symbol, pos, slPrice, pos.slOrderId);
+  markBotStop(symbol, pos.side, slPrice);
 }
 
 // Income records in [startTime, endTime] — the building block for the daily/period PnL
@@ -4830,7 +4866,7 @@ app.listen(PORT, () => {
   console.log(`  Auto-commit: ${CONFIG.autoCommitGainPct > 0 ? `encaixa quando PnL ≥ ${CONFIG.autoCommitGainPct}% da margem` : CONFIG.autoCommitGainUSD > 0 ? `encaixa quando PnL ≥ $${CONFIG.autoCommitGainUSD}` : "desativado (AUTO_COMMIT_GAIN_PCT ou _USD para ativar)"} | verifica a cada ${CONFIG.positionPollMs / 1000}s (POSITION_POLL_MS)`);
   console.log(`  /target3  : encaixe condicional por posição (fecha + re-entrada quando PnL ≥ X) | mesmo poller`);
   console.log(`  Guardas   : ${CONFIG.guardEnabled ? `posição sem stop há ${CONFIG.guardNakedMinutes} min (repete a cada ${CONFIG.guardRepeatMinutes} min) | tecto de perda $${CONFIG.guardMaxLossUsd} | reforço em perda | liquidação a ${CONFIG.guardLiqWarn * 100}%/${CONFIG.guardLiqCrit * 100}% | ${CONFIG.guardAutoStop ? "COLOCA o stop do tecto" : "só avisa"}` : "desativadas (GUARD_ENABLED=false)"}`);
-  console.log(`  Ratchet SL: ${CONFIG.trailRatchetEnabled ? `acompanha o lucro movendo o SL (nunca recua) a cada ${CONFIG.positionPollMs / 1000}s | só com a posição em lucro${CONFIG.trailRatchetActivatePct > 0 ? ` (+${(CONFIG.trailRatchetActivatePct * 100).toFixed(2)}% além da entrada)` : ""} | até ao break-even com +${CONFIG.trailBeAtr} ATR a favor${CONFIG.trailBeGapAtr > 0 ? ` (folga mín ${CONFIG.trailBeGapAtr} ATR ao melhor preço)` : ""}, depois a ${CONFIG.trailRatchetAtr} ATR do melhor preço | só com novo melhor preço, ATR fixo por entrada | passo mín ${CONFIG.trailRatchetMinStepAtr} × ATR(${CONFIG.atrPeriod}, ${CONFIG.candleInterval}m), sem ATR ${(CONFIG.trailRatchetMinStepPct * 100).toFixed(0)}% da distância | não cria SL onde não existe` : "desativado (TRAIL_RATCHET_ENABLED=true para ativar)"}`);
+  console.log(`  Ratchet SL: ${CONFIG.trailRatchetEnabled ? `acompanha o lucro movendo o SL (nunca recua) a cada ${CONFIG.positionPollMs / 1000}s | só com a posição em lucro${CONFIG.trailRatchetActivatePct > 0 ? ` (+${(CONFIG.trailRatchetActivatePct * 100).toFixed(2)}% além da entrada)` : ""} | até ao break-even com +${CONFIG.trailBeAtr} ATR a favor${CONFIG.trailBeGapAtr > 0 ? ` (folga mín ${CONFIG.trailBeGapAtr} ATR ao melhor preço)` : ""}, depois a ${CONFIG.trailRatchetAtr} ATR do melhor preço | só com novo melhor preço, ATR fixo por entrada | SL editado na app: mantém a distância escolhida | passo máx ${CONFIG.trailMaxStepFrac > 0 && CONFIG.trailMaxStepFrac < 1 ? `${Math.round(CONFIG.trailMaxStepFrac * 100)}% da distância ao preço` : "sem limite"} | passo mín ${CONFIG.trailRatchetMinStepAtr} × ATR(${CONFIG.atrPeriod}, ${CONFIG.candleInterval}m), sem ATR ${(CONFIG.trailRatchetMinStepPct * 100).toFixed(0)}% da distância | não cria SL onde não existe` : "desativado (TRAIL_RATCHET_ENABLED=true para ativar)"}`);
   console.log(`  Chase     : ${CONFIG.commitChaseEnabled ? `reajusta a limite de re-entrada a cada ${CONFIG.commitChaseIntervalMs / 1000}s (${(CONFIG.commitChaseStepPct * 100).toFixed(0)}% do que falta, máx ${CONFIG.commitChaseMaxSteps} passos, cede no máx ${(CONFIG.commitChaseMaxPct * 100).toFixed(0)}% do pullback)` : "desativado (COMMIT_CHASE_ENABLED=true para ativar)"}`);
   console.log(`  Endpoint : POST /webhook`);
   console.log(`  Payload  : { "secret":"...", "action":"buy|sell", "symbol":"BTCUSDT", "price":75000, "sl":74000 (opcional), "atr":0.5 (opcional) }`);
