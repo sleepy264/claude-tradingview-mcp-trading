@@ -252,6 +252,10 @@ const CONFIG = {
   // quando um stop existente vale mais do que isto, e — só com GUARD_AUTO_STOP=true —
   // para o bot colocar ele próprio o stop numa posição que ficou sem nenhum.
   guardMaxLossUsd:    parseFloat(process.env.GUARD_MAX_LOSS_USD   || "150"),
+  // O tecto é o MENOR entre GUARD_MAX_LOSS_USD e esta fração do notional à entrada
+  // (preço médio × quantidade). 0.05 = 5%: numa posição de $1000 o tecto é −$50.
+  // Os stops postos à mão andavam por 2–9% do notional (mediana ~5%). 0 = só o valor fixo.
+  guardMaxLossPct:    parseFloat(process.env.GUARD_MAX_LOSS_PCT   || "0.05"),
   guardNakedMinutes:  parseFloat(process.env.GUARD_NAKED_MINUTES  || "5"),   // tolerância sem stop
   guardRepeatMinutes: parseFloat(process.env.GUARD_REPEAT_MINUTES || "60"),  // repete enquanto durar
   guardAutoStop:      process.env.GUARD_AUTO_STOP === "true",
@@ -2127,7 +2131,12 @@ async function ratchetStops(positions) {
 async function guardPositions(positions) {
   if (!CONFIG.guardEnabled || CONFIG.paperTrading) return;
   const now = Date.now();
-  const cap = CONFIG.guardMaxLossUsd;
+  // Tecto por posição: X% do notional à entrada, nunca acima de GUARD_MAX_LOSS_USD.
+  const capFor = p => {
+    const pct = CONFIG.guardMaxLossPct;
+    const byPct = pct > 0 && p.avgPrice > 0 && p.size > 0 ? pct * p.avgPrice * p.size : Infinity;
+    return Math.min(CONFIG.guardMaxLossUsd > 0 ? CONFIG.guardMaxLossUsd : Infinity, byPct);
+  };
   let dirty = false;
   const live = new Set(positions.map(p => targetKey(p.symbol, p.side)));
   for (const k of Object.keys(guards)) if (!live.has(k)) { delete guards[k]; dirty = true; }
@@ -2141,6 +2150,7 @@ async function guardPositions(positions) {
     const liqTxt = liq > 0 && p.markPrice > 0
       ? `liquidação ${px(liq)} (a ${(100 * Math.abs(p.markPrice - liq) / p.markPrice).toFixed(2)}% do preço)`
       : "sem preço de liquidação";
+    const cap    = capFor(p);
     let g = guards[key];
     if (!g) { g = guards[key] = { size: p.size, avg: p.avgPrice, losingAdds: 0, liqLevel: 0 }; dirty = true; }
     try {
@@ -2192,17 +2202,25 @@ async function guardPositions(positions) {
       if (!p.protKnown) continue;   // protecções não lidas neste tick — não é "sem stop"
       if (p.stopLoss > 0) {
         if (g.nakedSince) { g.nakedSince = null; g.nakedAlertAt = null; dirty = true; }
-        // Tem stop, mas vale mais do que o tecto. Uma vez por preço de stop.
+        // Tem stop, mas vale mais do que o tecto. Avisa uma vez; volta a avisar só se o stop
+        // ficar ainda mais longe (o ratchet a apertá-lo passo a passo não repete o aviso),
+        // e rearma quando o stop volta para dentro do tecto.
         const slLoss = (isLong ? p.avgPrice - p.stopLoss : p.stopLoss - p.avgPrice) * p.size;
-        if (slLoss > cap * 1.05 && g.capWarned !== p.stopLoss) {
+        if (!Number.isFinite(cap)) continue;
+        const warnedPx = typeof g.capWarned === "number" ? g.capWarned : null;
+        const further  = warnedPx == null || (isLong ? p.stopLoss < warnedPx : p.stopLoss > warnedPx);
+        if (slLoss <= cap && warnedPx != null) { g.capWarned = null; dirty = true; }
+        if (slLoss > cap * 1.05 && further) {
           g.capWarned = p.stopLoss; dirty = true;
+          const pctTxt = p.avgPrice * p.size > 0 ? ` (${(100 * slLoss / (p.avgPrice * p.size)).toFixed(1)}% do notional)` : "";
           await sendTelegram(
-            `⚠️ ${head} — o stop em ${px(p.stopLoss)} vale ${fmtUsd(-slLoss)}, acima do tecto de ${fmtUsd(-cap)}\n` +
+            `⚠️ ${head} — o stop em ${px(p.stopLoss)} vale ${fmtUsd(-slLoss)}${pctTxt}, acima do tecto de ${fmtUsd(-cap)}\n` +
             `Para o tecto ficaria em ${px(isLong ? p.avgPrice - cap / p.size : p.avgPrice + cap / p.size)}.`
           );
         }
         continue;
       }
+      if (!Number.isFinite(cap)) continue;   // tecto desligado (USD e % a 0)
       if (!g.nakedSince) { g.nakedSince = now; dirty = true; }
       const due = now - g.nakedSince >= CONFIG.guardNakedMinutes * 60_000 &&
                   (!g.nakedAlertAt || now - g.nakedAlertAt >= CONFIG.guardRepeatMinutes * 60_000);
@@ -4865,7 +4883,7 @@ app.listen(PORT, () => {
   console.log(`  /commit3  : menu lista ganhos > $${CONFIG.commitMinGainUSD} | ordem LIMITE na BingX @ pullback ${CONFIG.commitPullbackAtrMult}×ATR (fallback ${(CONFIG.commitPullbackPct * 100).toFixed(2)}%) | expira em ${CONFIG.reentryExpiryHours}h${CONFIG.commitBreakoutAtrMult > 0 ? ` | fallback mercado se romper ${CONFIG.commitBreakoutAtrMult}×ATR` : ""}`);
   console.log(`  Auto-commit: ${CONFIG.autoCommitGainPct > 0 ? `encaixa quando PnL ≥ ${CONFIG.autoCommitGainPct}% da margem` : CONFIG.autoCommitGainUSD > 0 ? `encaixa quando PnL ≥ $${CONFIG.autoCommitGainUSD}` : "desativado (AUTO_COMMIT_GAIN_PCT ou _USD para ativar)"} | verifica a cada ${CONFIG.positionPollMs / 1000}s (POSITION_POLL_MS)`);
   console.log(`  /target3  : encaixe condicional por posição (fecha + re-entrada quando PnL ≥ X) | mesmo poller`);
-  console.log(`  Guardas   : ${CONFIG.guardEnabled ? `posição sem stop há ${CONFIG.guardNakedMinutes} min (repete a cada ${CONFIG.guardRepeatMinutes} min) | tecto de perda $${CONFIG.guardMaxLossUsd} | reforço em perda | liquidação a ${CONFIG.guardLiqWarn * 100}%/${CONFIG.guardLiqCrit * 100}% | ${CONFIG.guardAutoStop ? "COLOCA o stop do tecto" : "só avisa"}` : "desativadas (GUARD_ENABLED=false)"}`);
+  console.log(`  Guardas   : ${CONFIG.guardEnabled ? `posição sem stop há ${CONFIG.guardNakedMinutes} min (repete a cada ${CONFIG.guardRepeatMinutes} min) | tecto de perda ${CONFIG.guardMaxLossPct > 0 ? `${+(CONFIG.guardMaxLossPct * 100).toFixed(2)}% do notional, máx ` : ""}$${CONFIG.guardMaxLossUsd} | reforço em perda | liquidação a ${CONFIG.guardLiqWarn * 100}%/${CONFIG.guardLiqCrit * 100}% | ${CONFIG.guardAutoStop ? "COLOCA o stop do tecto" : "só avisa"}` : "desativadas (GUARD_ENABLED=false)"}`);
   console.log(`  Ratchet SL: ${CONFIG.trailRatchetEnabled ? `acompanha o lucro movendo o SL (nunca recua) a cada ${CONFIG.positionPollMs / 1000}s | só com a posição em lucro${CONFIG.trailRatchetActivatePct > 0 ? ` (+${(CONFIG.trailRatchetActivatePct * 100).toFixed(2)}% além da entrada)` : ""} | até ao break-even com +${CONFIG.trailBeAtr} ATR a favor${CONFIG.trailBeGapAtr > 0 ? ` (folga mín ${CONFIG.trailBeGapAtr} ATR ao melhor preço)` : ""}, depois a ${CONFIG.trailRatchetAtr} ATR do melhor preço | só com novo melhor preço, ATR fixo por entrada | SL editado na app: mantém a distância escolhida | passo máx ${CONFIG.trailMaxStepFrac > 0 && CONFIG.trailMaxStepFrac < 1 ? `${Math.round(CONFIG.trailMaxStepFrac * 100)}% da distância ao preço` : "sem limite"} | passo mín ${CONFIG.trailRatchetMinStepAtr} × ATR(${CONFIG.atrPeriod}, ${CONFIG.candleInterval}m), sem ATR ${(CONFIG.trailRatchetMinStepPct * 100).toFixed(0)}% da distância | não cria SL onde não existe` : "desativado (TRAIL_RATCHET_ENABLED=true para ativar)"}`);
   console.log(`  Chase     : ${CONFIG.commitChaseEnabled ? `reajusta a limite de re-entrada a cada ${CONFIG.commitChaseIntervalMs / 1000}s (${(CONFIG.commitChaseStepPct * 100).toFixed(0)}% do que falta, máx ${CONFIG.commitChaseMaxSteps} passos, cede no máx ${(CONFIG.commitChaseMaxPct * 100).toFixed(0)}% do pullback)` : "desativado (COMMIT_CHASE_ENABLED=true para ativar)"}`);
   console.log(`  Endpoint : POST /webhook`);
