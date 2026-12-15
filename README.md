@@ -10,7 +10,7 @@ Toda a lógica de negociação é idêntica à do v2 — só a camada de exchang
 | Branch | `v2` | `v3` (mesmo repo) |
 | Exchange | Bybit (API v5) | BingX (open-api, swap) |
 | Telegram | bot/canal do v2 | **bot/canal próprios** |
-| Comandos | `/pnl2 /pos2 /commit2 /close2` | `/pnl3 /pos3 /commit3 /close3` (+ `/stats7`, `/stats30`) |
+| Comandos | `/pnl2 /pos2 /commit2 /close2` | `/pnl3 /pos3 /buy3 /sell3 /commit3 /close3` (+ `/stats7`, `/stats30`) |
 | Webhook | serviço Railway do v2 | **serviço Railway próprio** (URL distinto) |
 
 Os dois são independentes: serviços, chaves, estado e canais separados. O v2 continua

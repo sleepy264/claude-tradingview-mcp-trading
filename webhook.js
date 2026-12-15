@@ -699,6 +699,18 @@ function splitStops(orders, size = 0) {
   return { total, partials };
 }
 
+// O mesmo para os TPs: um total e parciais. O total é o que fecha tudo; não havendo, o mais
+// distante da entrada (o último a disparar) — é esse nível que uma re-entrada herda.
+function splitTps(orders, size = 0, isLong = true) {
+  const qty   = o => parseFloat(o.origQty || "0");
+  const price = o => parseFloat(o.stopPrice || o.price || "0");
+  const all   = orders.filter(o => o.type === "TAKE_PROFIT_MARKET" || o.type === "TAKE_PROFIT")
+    .sort((a, b) => isLong ? price(a) - price(b) : price(b) - price(a));   // o primeiro a disparar à frente
+  const total = all.find(o => String(o.closePosition) === "true" || qty(o) === 0 || (size > 0 && qty(o) >= size * 0.999))
+             || all.at(-1) || null;
+  return { total, all: all.map(o => ({ price: price(o), qty: o === total && (String(o.closePosition) === "true" || qty(o) === 0) ? 0 : qty(o) })) };
+}
+
 // Na BingX o SL/TP/trailing NÃO são atributos da posição — são ordens condicionais
 // separadas, e por isso /user/positions não os traz (getAllOpenPositions devolve-os
 // vazios). Isto enche-os para uma LISTA de posições com UMA só chamada a openOrders
@@ -724,11 +736,12 @@ async function attachProtections(positions) {
   for (const p of positions) {
     const mine  = byKey.get(key(p.symbol, p.side === "Sell" ? "SHORT" : "LONG")) || [];
     const { total: sl, partials } = splitStops(mine, p.size);
-    const tp    = mine.find(o => o.type === "TAKE_PROFIT_MARKET" || o.type === "TAKE_PROFIT");
+    const { total: tp, all: tpsAll } = splitTps(mine, p.size, p.side === "Buy");
     const trail = mine.find(o => o.type === "TRAILING_STOP_MARKET");
     // stopLoss é SEMPRE o stop total: é esse que o ratchet move e as guardas avaliam.
     p.stopLoss     = sl ? parseFloat(sl.stopPrice || sl.price || "0") : 0;
     p.partialStops = partials;
+    p.takeProfits  = tpsAll;
     p.takeProfit   = tp ? parseFloat(tp.stopPrice || tp.price || "0") : 0;
     p.trailingStop = trail ? 1 : 0;
     p.slOrderId    = sl?.orderId ?? null;   // o ratchet precisa dele para substituir o stop
@@ -1092,7 +1105,12 @@ async function handleTelegramCommand(text, chatId) {
           `🛡 SL${parts.length ? " total" : ""}: ${p.stopLoss > 0 ? `$${formatPrice(p.stopLoss, p.symbol)}${dist(p.stopLoss)}${val(p.stopLoss, restQty)}${before.length ? ` <i>(${restQty} que sobra)</i>` : ""}` : "—"}`,
           ...parts.map(x => `🛡 SL parcial ${p.size > 0 ? `${Math.round(100 * x.qty / p.size)}% (${x.qty})` : x.qty}: $${formatPrice(x.price, p.symbol)}${dist(x.price)}${val(x.price, x.qty)}`),
           ...(worst !== null ? [`Σ se todos dispararem: <b>${fmtUsd(worst)}</b>`] : []),
-          `🎯 TP: ${p.takeProfit > 0 ? `$${formatPrice(p.takeProfit, p.symbol)}${dist(p.takeProfit)}` : "—"}`,
+          ...((p.takeProfits || []).length > 1
+            ? p.takeProfits.map((x, i, a) => {
+                const q = x.qty || Math.max(0, +(p.size - a.slice(0, i).reduce((s, y) => s + y.qty, 0)).toFixed(8));
+                return `🎯 TP${i + 1} ${p.size > 0 ? `${Math.round(100 * q / p.size)}% ` : ""}(${q}): $${formatPrice(x.price, p.symbol)}${dist(x.price)}${val(x.price, q)}`;
+              })
+            : [`🎯 TP: ${p.takeProfit > 0 ? `$${formatPrice(p.takeProfit, p.symbol)}${dist(p.takeProfit)}` : "—"}`]),
           ...(p.trailingStop ? ["📉 trailing ativo"] : []),
         ].join(" | ");
         const est = estimateNetPnl(p, taker);
@@ -1163,6 +1181,12 @@ async function handleTelegramCommand(text, chatId) {
     } catch (e) {
       await sendTelegram(`❌ Erro ao listar ganhos: ${e.message}`, chatId);
     }
+    return;
+  }
+
+  // /buy3 | /sell3 SYMBOL USDT market|limit PREÇO|stop PREÇO [sl PREÇO] [tp PREÇO]
+  if (cmd === "/buy3" || cmd === "/sell3") {
+    await handleManualOrder(text, chatId);
     return;
   }
 
@@ -1561,6 +1585,560 @@ async function resolvePositionOrAsk(symbol, side, chatId, cmd, verb, extraArgs =
   return null;
 }
 
+// ─── /buy3 e /sell3 — abrir uma posição pelo Telegram ────────────────────────
+// O tamanho é o NOTIONAL em USDT. A alavancagem não é tocada: usa-se a que está definida
+// na BingX para o par e o lado, e a margem consumida é notional ÷ alavancagem.
+// Nada é enviado sem confirmação. O código de confirmação vale 60s e UMA vez: um segundo
+// toque no botão (ou uma mensagem repetida) não pode abrir a posição duas vezes.
+const MANUAL_CONFIRM_TTL_MS = 60_000;
+const MANUAL_MAKER_MS       = 8_000;  // tempo da limite maker antes de ir a mercado
+const MANUAL_MAX_MOVE       = 0.01;   // preço mexeu >1% desde o resumo → pede de novo
+const manualOrders = new Map();       // código → { spec, plan, chatId, expires }
+
+const escHtml = s => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function manualUsage(cmd) {
+  const up = cmd === "/buy3";
+  return `<b>${up ? "🟢 Comprar (LONG)" : "🔴 Vender (SHORT)"}</b>\n` +
+    `<code>${cmd} BTCUSDT 1000 market</code> — tenta limite (maker), depois mercado\n` +
+    `<code>${cmd} BTCUSDT 1000 limit PREÇO</code> — limite à espera ${up ? "abaixo" : "acima"} do mercado\n` +
+    `<code>${cmd} BTCUSDT 1000 stop PREÇO</code> — entra a mercado se o preço ${up ? "subir" : "descer"} até lá\n` +
+    `Opcional no fim: <code>sl PREÇO</code> e <code>tp PREÇO</code> (fecha tudo)\n` +
+    `Ou vários TPs: <code>tp1 P tp2 P tp3 P</code> — fecham 30%, mais 50%, e o resto\n` +
+    `<i>1000 = valor da posição em USDT. A margem depende da alavancagem definida na BingX.</i>`;
+}
+
+function manualNum(s, what) {
+  if (!/^\d+([.,]\d+)?$/.test(s || "")) throw new Error(`${what} inválido: "${s ?? ""}" (escreve 1500 ou 0.25, sem separador de milhares)`);
+  const v = parseFloat(s.replace(",", "."));
+  if (!(v > 0)) throw new Error(`${what} tem de ser maior que zero`);
+  return v;
+}
+
+// "/buy3 BTCUSDT 1000 limit 58000 sl 57000" → { action, symbol, usd, type, price, sl, tp }.
+// Lança um erro legível em tudo o que não perceber: numa ordem, adivinhar é pior que recusar.
+function parseManualOrder(text) {
+  const parts  = String(text || "").trim().split(/\s+/);
+  const action = /^\/buy3/i.test(parts[0]) ? "buy" : "sell";
+  const num = manualNum;
+  const symbol = (parts[1] || "").toUpperCase();
+  if (!/^[A-Z0-9-]+$/.test(symbol)) throw new Error(`par inválido: "${parts[1] ?? ""}"`);
+  const out = { action, symbol, usd: num(parts[2], "tamanho"), type: null, price: null, sl: null, tp: null, tps: [] };
+  const TYPES = { market: "market", mercado: "market", limit: "limit", limite: "limit", stop: "stop" };
+  for (let i = 3; i < parts.length; i++) {
+    const w = parts[i].toLowerCase();
+    if (TYPES[w]) {
+      if (out.type) throw new Error("indica só um tipo: market, limit ou stop");
+      out.type = TYPES[w];
+      if (out.type !== "market") out.price = num(parts[++i], `preço do ${out.type}`);
+    } else if (w === "sl" || w === "tp") {
+      if (out[w]) throw new Error(`${w} repetido`);
+      out[w] = num(parts[++i], w.toUpperCase());
+    } else if (/^tp[123]$/.test(w)) {
+      const k = +w[2] - 1;
+      if (out.tps[k]) throw new Error(`${w} repetido`);
+      out.tps[k] = num(parts[++i], w.toUpperCase());
+    } else throw new Error(`não percebi "${parts[i]}"`);
+  }
+  if (out.tps.length && out.tp) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois");
+  for (let k = 0; k < out.tps.length; k++) if (!out.tps[k]) throw new Error(`falta o tp${k + 1}`);
+  return out;
+}
+
+// O par escrito pelo utilizador → o símbolo que o bot usa, se existir e estiver aberto à API.
+async function resolveManualSymbol(raw) {
+  await getContracts();   // sem a lista em cache, os nomes de exibição não resolvem
+  let sym = canonicalSymbol(raw);
+  let ok  = await checkSymbolTradable(sym, "open");
+  if (!ok.ok && !/USD[TC]$/.test(sym)) {            // "BTC" → BTCUSDT
+    const alt = canonicalSymbol(`${raw}USDT`);
+    const r   = await checkSymbolTradable(alt, "open");
+    if (r.ok) { sym = alt; ok = r; }
+  }
+  if (!ok.ok) throw new Error(ok.reason);
+  if (nonCryptoBlocked(sym)) throw new Error(NON_CRYPTO_MSG);
+  return sym;
+}
+
+// Lê o mercado e a conta e devolve tudo o que o resumo e a execução precisam. Só leituras.
+async function buildManualPlan(spec) {
+  const contracts = await getContracts();
+  const sym = await resolveManualSymbol(spec.symbol);
+  const bx = toBingxSymbol(sym);
+  // Sem os dados do contrato a precisão seria inventada — numa ordem nova não se arrisca.
+  if (!contracts.some(c => c.symbol === bx)) throw new Error("dados do contrato indisponíveis — tenta de novo");
+
+  const isBuy = spec.action === "buy", side = isBuy ? "Buy" : "Sell";
+  const { minQty, qtyStep, tickSize, minNotional } = await getInstrumentInfo(sym);
+  const { bid, ask } = await fetchBidAsk(sym);
+  const market = isBuy ? ask : bid;
+  const px = v => `$${formatPrice(v, sym)}`;
+
+  let price = null;
+  if (spec.type !== "market") {
+    price = parseFloat(roundToTick(spec.price, tickSize));
+    if (Math.abs(price - market) / market > 0.5) throw new Error(`preço ${px(price)} está a mais de 50% do mercado (${px(market)}) — engano?`);
+    if (spec.type === "limit" && (isBuy ? price >= ask : price <= bid))
+      throw new Error(`uma limite de ${isBuy ? "compra" : "venda"} a ${px(price)} executava já (mercado ${px(market)}). Usa <code>market</code>, ou <code>stop</code> para entrar ${isBuy ? "acima" : "abaixo"} do mercado.`);
+    if (spec.type === "stop" && (isBuy ? price <= ask : price >= bid))
+      throw new Error(`um ${isBuy ? "buy" : "sell"} stop tem de ficar ${isBuy ? "acima" : "abaixo"} do mercado (${px(market)}). Para ${px(price)} usa <code>limit</code>.`);
+  }
+  const ref = price ?? market;
+  const lvl = v => v ? parseFloat(roundToTick(v, tickSize)) : null;
+  const sl = lvl(spec.sl), tp = lvl(spec.tp);
+  if (sl && (isBuy ? sl >= ref : sl <= ref)) throw new Error(`o SL ${px(sl)} tem de ficar ${isBuy ? "abaixo" : "acima"} da entrada (${px(ref)})`);
+  if (tp && (isBuy ? tp <= ref : tp >= ref)) throw new Error(`o TP ${px(tp)} tem de ficar ${isBuy ? "acima" : "abaixo"} da entrada (${px(ref)})`);
+
+  const tps = (spec.tps || []).map(lvl);
+  tps.forEach((t, i) => {
+    const prev = i ? tps[i - 1] : ref;
+    if (isBuy ? t <= prev : t >= prev) throw new Error(`o TP${i + 1} ${px(t)} tem de ficar ${isBuy ? "acima" : "abaixo"} ${i ? `do TP${i}` : "da entrada"} (${px(prev)})`);
+  });
+
+  // Arredonda para BAIXO e recusa abaixo do mínimo: subir para o mínimo do par abria uma
+  // posição maior do que a pedida.
+  const decimals = Math.max(0, Math.round(-Math.log10(qtyStep)));
+  const qty    = Math.floor(spec.usd / ref / qtyStep + 1e-9) * qtyStep;
+  const minUsd = Math.max(minQty * ref, minNotional || 0);
+  if (qty < minQty * (1 - 1e-9) || qty * ref < (minNotional || 0)) throw new Error(`tamanho abaixo do mínimo da BingX para ${sym} (~$${(minUsd + qtyStep * ref).toFixed(2)})`);
+
+  const tpQty = splitTpQty(qty, tps.length, qtyStep);
+  tpQty.forEach((q, i) => {
+    if (q < minQty * (1 - 1e-9) || q * ref < (minNotional || 0)) throw new Error(`posição pequena demais para dividir: o TP${i + 1} fecharia só ${q.toFixed(decimals)} (mínimo da BingX ~$${minUsd.toFixed(2)}). Aumenta o tamanho ou usa um só tp.`);
+  });
+
+  const levData  = await bxRequest("GET", "/openApi/swap/v2/trade/leverage", { symbol: bx });
+  const leverage = parseFloat((isBuy ? levData?.longLeverage : levData?.shortLeverage) || "0");
+  if (!(leverage > 0)) throw new Error("não consegui ler a alavancagem definida na BingX");
+  let available = null;
+  try {
+    const b = await bxRequest("GET", "/openApi/swap/v2/user/balance", {});
+    const v = parseFloat((b?.balance || b)?.availableMargin);
+    if (Number.isFinite(v)) available = v;
+  } catch {}
+
+  const open     = await getOpenPositionsFor(sym);
+  const same     = open.find(p => p.side === side) || null;
+  const opposite = open.find(p => p.side !== side) || null;
+  if (opposite && POSITION_MODE !== "hedge")
+    throw new Error(`a conta está em modo one-way e há uma posição ${opposite.side === "Buy" ? "LONG" : "SHORT"} aberta: esta ordem reduzia-a em vez de abrir outra. Fecha-a primeiro com /close3.`);
+  // Um segundo SL/TP anexado a uma posição que já existe pode entrar em conflito com o dela.
+  if (same && (sl || tp || tps.length)) throw new Error(`já tens ${isBuy ? "LONG" : "SHORT"} neste par. Para reforçar, envia sem sl/tp e ajusta a proteção na app.`);
+  const pending = (await getPendingOrders()).filter(o => o.symbol === sym && !o.reduceOnly);
+
+  return { sym, bx, isBuy, side, type: spec.type, price, ref, sl, tp, tps, tpQty, qtyStr: qty.toFixed(decimals), qty, decimals,
+           minQty, minNotional: minNotional || 0, qtyStep, tickSize, notional: qty * ref, leverage, margin: qty * ref / leverage,
+           available, same, opposite, pending };
+}
+
+const manualTypeText = p => p.type === "market" ? `mercado (limite maker ${MANUAL_MAKER_MS / 1000}s primeiro)`
+  : p.type === "limit" ? `limite a $${formatPrice(p.price, p.sym)}`
+  : `${p.isBuy ? "buy" : "sell"} stop a $${formatPrice(p.price, p.sym)}`;
+
+async function manualPreview(p) {
+  const px   = v => `$${formatPrice(v, p.sym)}`;
+  const fees = await getCommissionRates();
+  const val  = lvl => fmtUsd(stopValue({ side: p.side, avgPrice: p.ref }, lvl, p.qty, fees));
+  const pos  = x => `${x.side === "Buy" ? "LONG" : "SHORT"} ${x.size} @ ${px(x.avgPrice)} | PnL ${fmtUsd(x.unrealizedPnl)}`;
+  const need = p.margin + p.notional * 0.0005;
+  const total = p.same ? p.same.size + p.qty : 0;
+  const gain  = p.tps.map((t, i) => stopValue({ side: p.side, avgPrice: p.ref }, t, p.tpQty[i], fees));
+  const left  = p.qty - p.tpQty.reduce((a, b) => a + b, 0);
+  const tpTxt = p.tps.length ? p.tps.map((t, i) => `🎯 TP${i + 1} ${px(t)} → fecha ${Math.round(100 * p.tpQty[i] / p.qty)}% (${p.tpQty[i].toFixed(p.decimals)}): ${fmtUsd(gain[i])}\n`).join("") +
+    (p.tps.length > 1 ? `Σ se todos dispararem: <b>${fmtUsd(gain.reduce((a, b) => a + b, 0))}</b>\n` : "") +
+    (left > p.qtyStep / 2 ? `⚠️ ${Math.round(100 * left / p.qty)}% (${left.toFixed(p.decimals)}) fica sem TP\n` : "") : "";
+  // O auto-commit fecha a posição TODA: se o limiar chega antes de um TP, esse TP nunca dispara.
+  const ac    = autoCommitEnabled() && !p.same ? autoCommitThreshold({ size: p.qty, avgPrice: p.ref, leverage: p.leverage }) : null;
+  const acPx  = ac ? p.ref + (p.isBuy ? 1 : -1) * ac.threshold / p.qty : null;
+  const lost  = acPx === null ? [] : (p.tps.length ? p.tps : p.tp ? [p.tp] : []).filter(t => p.isBuy ? t > acPx : t < acPx);
+  const acTxt = lost.length ? `🚨 <b>O auto-commit fecha tudo em ~${px(acPx)}</b> (${ac.label}), antes de ${lost.length} TP${lost.length > 1 ? "s" : ""}\n` : "";
+  return `${p.isBuy ? "🟢" : "🔴"} <b>${p.isBuy ? "COMPRAR (LONG)" : "VENDER (SHORT)"} ${prettySymbol(p.sym)}?</b>\n` +
+    `Entrada: <b>${manualTypeText(p)}</b>${p.type === "market" ? ` | preço ~${px(p.ref)}` : ""}\n` +
+    `Posição: <b>$${p.notional.toFixed(2)}</b> (qty ${p.qtyStr})\n` +
+    `Margem: $${p.margin.toFixed(2)} com ${p.leverage}x${p.available !== null ? ` | disponível $${p.available.toFixed(2)}` : ""}\n` +
+    (p.available !== null && need > p.available ? `🚨 <b>A margem disponível não chega</b> — a BingX deve recusar a ordem.\n` : "") +
+    (p.sl ? `🛡 SL ${px(p.sl)} → ${val(p.sl)}\n` : p.same?.stopLoss > 0 ? `🛡 SL atual da posição: ${px(p.same.stopLoss)}\n` : `⚠️ <b>SEM SL</b>${CONFIG.guardEnabled ? ` — a guarda ${CONFIG.guardAutoStop ? "coloca um" : "avisa"} após ${CONFIG.guardNakedMinutes} min sem SL` : ""}\n`) +
+    (p.tp ? `🎯 TP ${px(p.tp)} → ${val(p.tp)}\n` : "") +
+    tpTxt + acTxt +
+    (p.same ? `\n➕ <b>REFORÇO</b> — já tens ${pos(p.same)}\nFica com ${total.toFixed(p.decimals)} e preço médio ~${px((p.same.size * p.same.avgPrice + p.qty * p.ref) / total)}\n` : "") +
+    (p.opposite ? `\n↔️ Já tens ${pos(p.opposite)}. <b>Não é fechada</b>: ficas com as duas (hedge).\n` : "") +
+    (p.pending.length ? `\n⏳ Há ${p.pending.length} ordem(ns) de abertura pendente(s) neste par — vê /wait3\n` : "");
+}
+
+// A exchange RECUSOU (resposta com código de erro) ou não sabemos o que aconteceu? Com um
+// timeout a ordem pode ter entrado: nesse caso não se envia outra por cima.
+const bxRejected = e => /^BingX \/|^limite de frequência/.test(e.message || "");
+
+async function sendManualOrder(p, extra, quantity, what) {
+  try {
+    const d  = await bxRequest("POST", "/openApi/swap/v2/trade/order", {
+      symbol: p.bx, side: p.isBuy ? "BUY" : "SELL", positionSide: psideOpen(p.side), quantity, ...extra,
+      ...(p.sl ? { stopLoss:   JSON.stringify({ type: "STOP_MARKET",        stopPrice: p.sl, workingType: "CONTRACT_PRICE" }) } : {}),
+      ...(p.tp ? { takeProfit: JSON.stringify({ type: "TAKE_PROFIT_MARKET", stopPrice: p.tp, workingType: "CONTRACT_PRICE" }) } : {}),
+    });
+    const id = d?.order?.orderId ?? d?.orderId;
+    if (!id) throw new Error("resposta sem número de ordem");
+    return id;
+  } catch (e) {
+    if (bxRejected(e)) { e.rejected = true; throw e; }
+    throw new Error(`não sei se a ${what} entrou (${e.message}). Nada mais foi enviado — verifica em /pos3 e /wait3 antes de repetir.`);
+  }
+}
+
+// Devolve { orderId, filledAs, executed, note }. Só envia a mercado o que falta, e só depois
+// de confirmar que a limite já não está viva.
+async function executeManualMarket(p) {
+  let limitId = null, limitPx = null, executed = 0;
+  let book = null;
+  try { book = await fetchBidAsk(p.sym); } catch {}
+  if (book) {
+    limitPx = roundToTick(p.isBuy ? book.bid : book.ask, p.tickSize);
+    try {
+      limitId = await sendManualOrder(p, { type: "LIMIT", price: limitPx, timeInForce: "PostOnly" }, p.qtyStr, "ordem limite");
+    } catch (e) {
+      if (!e.rejected) throw e;
+      console.log(`  ⚠️  Entrada manual: limite recusada (${e.message}) — a mercado`);
+    }
+  }
+  if (limitId) {
+    await new Promise(r => setTimeout(r, MANUAL_MAKER_MS));
+    let info = await getOrderInfo(p.sym, limitId);
+    if (info.status !== "Filled") info = await cancelConfirmed(p.sym, limitId);
+    if (info.status === "Filled") {
+      recordFill("entry", p.sym, "maker", p.qty * parseFloat(limitPx));
+      return { orderId: limitId, filledAs: "maker", executed: p.qty, note: "" };
+    }
+    if (info.status !== "Cancelled" && info.status !== "Deactivated")
+      throw new Error(`não consegui confirmar o cancelamento da limite @ $${limitPx} (${info.status ?? "sem resposta"}). Não enviei a mercado para não duplicar — verifica em /pos3 e /wait3.`);
+    executed = info.executedQty || 0;
+  }
+
+  const rest = Math.floor((p.qty - executed) / p.qtyStep + 1e-9) * p.qtyStep;
+  const partial = note => {
+    recordFill("entry", p.sym, "maker", executed * parseFloat(limitPx));
+    return { orderId: limitId, filledAs: "maker", executed, note };
+  };
+  if (executed > 0) {
+    if (rest < p.minQty * (1 - 1e-9) || rest * p.ref < p.minNotional) return partial("O resto é menor do que o mínimo da BingX.");
+    // Dois pedidos com SL/TP anexado na mesma posição podem entrar em conflito.
+    if (p.sl || p.tp) return partial("O resto não foi enviado a mercado, para não pôr em conflito o SL/TP já anexado.");
+  }
+  let id;
+  try { id = await sendManualOrder(p, { type: "MARKET" }, rest.toFixed(p.decimals), "ordem a mercado"); }
+  catch (e) {
+    if (executed > 0) return partial(`O resto a mercado falhou: ${escHtml(e.message)}`);
+    throw e;
+  }
+  recordFill("entry", p.sym, executed > 0 ? "mixed" : "taker", p.notional, executed > 0 ? executed * parseFloat(limitPx) : null);
+  return { orderId: id, filledAs: executed > 0 ? "mixed" : "taker", executed: p.qty, note: "" };
+}
+
+async function confirmManualOrder(code, action, chatId) {
+  const m = manualOrders.get(code);
+  if (!m || m.chatId !== chatId || m.spec.action !== action || Date.now() > m.expires) {
+    if (m && Date.now() > m.expires) manualOrders.delete(code);
+    await sendTelegram(`⌛ Essa confirmação expirou ou já foi usada — <b>nada foi enviado agora</b>. Repete o comando.`, chatId);
+    return;
+  }
+  manualOrders.delete(code);   // antes de qualquer await: um toque duplo não passa daqui
+
+  await withSymbolLock(m.plan.sym, async () => {
+    const name = prettySymbol(m.plan.sym), cmd = `/${action}3`;
+    try {
+      // Tudo relido: o que conta é o mercado e a conta de agora, não os do resumo.
+      const p    = await buildManualPlan(m.spec);
+      const sig  = x => `${x.same?.size ?? 0}|${x.opposite?.size ?? 0}|${x.leverage}`;
+      const move = Math.abs(p.ref - m.plan.ref) / m.plan.ref;
+      if (move > MANUAL_MAX_MOVE) throw new Error(`o preço mexeu ${(move * 100).toFixed(2)}% desde o resumo — repete o comando`);
+      if (sig(p) !== sig(m.plan)) throw new Error(`a posição ou a alavancagem mudou desde o resumo — repete o comando`);
+      const head = `${p.isBuy ? "🟢" : "🔴"} <b>Bot v3 ${name}</b> — ${p.isBuy ? "LONG" : "SHORT"}`;
+
+      if (p.type !== "market") {
+        const price = roundToTick(p.price, p.tickSize);
+        const id = await sendManualOrder(p, p.type === "limit"
+          ? { type: "LIMIT", price, timeInForce: "GTC" }
+          : { type: "TRIGGER_MARKET", stopPrice: price, workingType: "CONTRACT_PRICE" }, p.qtyStr, "ordem");
+        console.log(`  📌 ${cmd} ${p.sym}: ${p.type} @ $${price} qty=${p.qtyStr} — ${id}`);
+        if (p.tps.length) { manualTps.push({ orderId: String(id), sym: p.sym, side: p.side, tps: p.tps, chatId }); saveManualTps(); }
+        logTrade(p.sym, action, price, p.notional.toFixed(2), id, "LIVE", `${cmd} ${p.type} pendente`);
+        await sendTelegram(`${head} — ordem colocada\n📌 ${manualTypeText(p)} | $${p.notional.toFixed(2)} (qty ${p.qtyStr})\n` +
+          `${p.sl ? `🛡 SL $${formatPrice(p.sl, p.sym)}` : "⚠️ Sem SL"}${p.tp ? ` | 🎯 TP $${formatPrice(p.tp, p.sym)}` : ""}${p.tps.length ? `\n🎯 ${p.tps.map((t, i) => `TP${i + 1} $${formatPrice(t, p.sym)}`).join(" | ")} — <i>coloco-os quando a ordem encher</i>` : ""}\nVer: /wait3 | Cancelar: <code>/closewait3 ${p.sym}</code>`, chatId);
+        return;
+      }
+
+      const r = await executeManualMarket(p);
+      console.log(`  ✅ ${cmd} ${p.sym}: qty=${r.executed} (${r.filledAs}) — ${r.orderId}`);
+      logTrade(p.sym, action, p.ref, (r.executed * p.ref).toFixed(2), r.orderId, "LIVE", `${cmd} market (${r.filledAs})`);
+      const tpTxt = p.tps.length ? await placeManualTps(p.sym, p.side, p.tps, r.executed) : "";
+      let now = null;
+      try { now = (await getOpenPositionsFor(p.sym)).find(x => x.side === p.side) || null; } catch {}
+      await sendTelegram(`${head} ${p.same ? "reforçado" : "aberto"}\n` +
+        `Executado: ${+r.executed.toFixed(p.decimals)}${r.executed < p.qty * 0.999999 ? ` de ${p.qtyStr}` : ""} | taxa ${r.filledAs === "maker" ? "maker 💚" : r.filledAs === "mixed" ? "parte maker, parte taker" : "taker"}\n` +
+        (r.note ? `⚠️ ${r.note}\n` : "") +
+        (now ? `Posição: ${now.size} @ $${formatPrice(now.avgPrice, p.sym)} (${now.leverage || p.leverage}x)\n` +
+               `${now.stopLoss > 0 ? `🛡 SL $${formatPrice(now.stopLoss, p.sym)}` : p.sl ? `🚨 Pediste SL $${formatPrice(p.sl, p.sym)} mas ainda não o vejo na BingX — confirma em /pos3` : "⚠️ Sem SL"}`
+             : "Vê a posição em /pos3") + (tpTxt ? `\n${tpTxt}` : ""), chatId);
+    } catch (e) {
+      console.log(`  ❌ ${cmd} ${name}: ${e.message}`);
+      await sendTelegram(`❌ <b>Bot v3 ${name}</b> — ${cmd}\n${e.message.includes("<code>") ? e.message : escHtml(e.message)}`, chatId);
+    }
+  });
+}
+
+async function showManualPreview(spec, chatId) {
+  const plan = await buildManualPlan(spec);
+  const msg  = await manualPreview(plan);
+  for (const [k, v] of manualOrders) if (Date.now() > v.expires || v.chatId === chatId) manualOrders.delete(k);   // só o último resumo vale
+  const code = crypto.randomBytes(3).toString("hex").toUpperCase();
+  manualOrders.set(code, { spec, plan, chatId, expires: Date.now() + MANUAL_CONFIRM_TTL_MS });
+  await sendTelegramKeyboard(`${msg}\n<i>Válido 60s. Nada foi enviado ainda.</i>`, [[`/${spec.action}3 confirmar ${code}`], ["❌ Cancelar"]], chatId);
+}
+
+// ── /buy3 e /sell3 passo a passo ─────────────────────────────────────────────
+// Sem o comando completo, o bot pergunta o que falta, uma coisa de cada vez. Cada resposta
+// é validada logo: um valor errado repete a pergunta em vez de deitar fora as anteriores.
+// O pedido vive no pendingInput (o mesmo do /target3) e só acaba no resumo de confirmação.
+const MANUAL_SKIP = "⏭ Saltar", MANUAL_TP_ALL = "TP1 fecha tudo", MANUAL_CANCEL = "❌ Cancelar";
+const MANUAL_TYPE_BTN = { "Mercado": "market", "Limit": "limit", "Stop": "stop" };
+
+function manualNextStep(w) {
+  if (!w.symbol) return "symbol";
+  if (!w.usd)    return "usd";
+  if (!w.type)   return "type";
+  if (w.type !== "market" && !w.price) return "price";
+  if (w.reinforce) return null;   // a posição já tem as proteções dela
+  if (!w.tpsDone) return `tp${w.tps.length + 1}`;
+  if (w.sl === undefined) return "sl";
+  return null;
+}
+
+// O mesmo pedido numa linha, para corrigir ou repetir sem voltar às perguntas.
+function manualCommandLine(w) {
+  return [`/${w.action}3`, w.symbol, w.usd, w.type, w.type !== "market" ? w.price : null,
+    w.tp ? `tp ${w.tp}` : null, ...(w.tps || []).map((t, i) => `tp${i + 1} ${t}`), w.sl ? `sl ${w.sl}` : null].filter(Boolean).join(" ");
+}
+
+// Preço a que a entrada se compara: o da ordem, ou o do mercado.
+async function manualRef(w) {
+  if (w.type !== "market" && w.price) return w.price;
+  const { bid, ask } = await fetchBidAsk(w.symbol);
+  return w.action === "buy" ? ask : bid;
+}
+
+async function askManualStep(w, chatId, error = "") {
+  const isBuy = w.action === "buy", step = manualNextStep(w);
+  if (!step) {
+    const spec = { action: w.action, symbol: w.symbol, usd: w.usd, type: w.type, price: w.price || null, sl: w.sl || null, tp: w.tp || null, tps: w.tps };
+    try { await showManualPreview(spec, chatId); }
+    catch (e) {
+      await sendTelegram(`⚠️ <b>/${w.action}3</b> — ${e.message.includes("<code>") ? e.message : escHtml(e.message)}\n\nNada foi enviado. Corrige e repete numa linha:\n<code>${manualCommandLine(w)}</code>`, chatId);
+    }
+    return;
+  }
+  let now = "";
+  if (w.symbol && step !== "usd") {
+    try { const { bid, ask } = await fetchBidAsk(w.symbol); now = `\n<i>Preço atual: $${formatPrice(isBuy ? ask : bid, w.symbol)}</i>`; } catch {}
+  }
+  const good = isBuy ? "acima" : "abaixo", bad = isBuy ? "abaixo" : "acima";
+  const Q = {
+    symbol: ["Que par? <i>(toca ou escreve, ex.: ANKR)</i>", [["BTCUSDT", "ETHUSDT", "SOLUSDT"]]],
+    usd:    ["Valor da posição em USDT?", [["500", "1000", "2000"]]],
+    type:   [`Como entrar?\n<b>Mercado</b>: já (tenta maker ${MANUAL_MAKER_MS / 1000}s)\n<b>Limit</b>: espera ${bad} do preço atual\n<b>Stop</b>: entra se o preço ${isBuy ? "subir" : "descer"} até lá`, [Object.keys(MANUAL_TYPE_BTN)]],
+    price:  [`Preço do ${w.type}? <i>(${w.type === "limit" ? bad : good} do atual)</i>`, []],
+    tp1:    [`Preço do <b>TP1</b>? Fecha 30%`, [[MANUAL_SKIP]]],
+    tp2:    [`Preço do <b>TP2</b>? Fecha mais 50%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
+    tp3:    [`Preço do <b>TP3</b>? Fecha o resto`, [[MANUAL_SKIP]]],
+    sl:     [`Preço do <b>SL</b>? <i>(${bad} da entrada)</i>`, [[MANUAL_SKIP]]],
+  }[step];
+  pendingInput.set(chatId, { kind: "manual", w, step, expires: Date.now() + PENDING_INPUT_TTL_MS });
+  const head = `${isBuy ? "🟢 LONG" : "🔴 SHORT"}${w.symbol ? ` ${prettySymbol(w.symbol)}` : ""}${w.usd ? ` · $${w.usd}` : ""}`;
+  await sendTelegramKeyboard(`${error ? `⚠️ ${escHtml(error)}\n\n` : ""}<b>${head}</b>\n${w.note || ""}${Q[0]}${now}`, [...Q[1], [MANUAL_CANCEL]], chatId);
+  w.note = "";
+}
+
+// Confirma o par e vê se já há posição desse lado: aí é um reforço, sem TP/SL próprios.
+async function setManualSymbol(w, raw) {
+  const symbol = String(raw).trim().toUpperCase();
+  if (!/^[A-Z0-9-]+$/.test(symbol)) throw new Error(`par inválido: "${raw}"`);
+  const sym  = await resolveManualSymbol(symbol);
+  const side = w.action === "buy" ? "Buy" : "Sell";
+  const same = (await getOpenPositionsFor(sym)).some(p => p.side === side);
+  if (same && (w.tps.length || w.tp || w.sl)) throw new Error(`já tens ${side === "Buy" ? "LONG" : "SHORT"} neste par. Para reforçar, envia sem sl/tp.`);
+  w.symbol    = sym;
+  w.reinforce = same;
+  if (same) w.note = "➕ <i>Já tens posição deste lado: é um reforço, por isso não pergunto TP nem SL.</i>\n";
+}
+
+async function handleManualInput(pend, text, chatId) {
+  const { w, step } = pend;
+  let error = "";
+  try {
+    const t = text.trim();
+    const skip = t === MANUAL_SKIP || /^saltar$/i.test(t);
+    if (step === "symbol") await setManualSymbol(w, t);
+    else if (step === "usd") w.usd = manualNum(t, "valor");
+    else if (step === "type") {
+      const k = Object.keys(MANUAL_TYPE_BTN).find(x => x.toLowerCase() === t.toLowerCase());
+      if (!k) throw new Error("escolhe Mercado, Limit ou Stop");
+      w.type = MANUAL_TYPE_BTN[k];
+    }
+    else if (step === "price") {
+      const v = manualNum(t, "preço");
+      const { bid, ask } = await fetchBidAsk(w.symbol);
+      const below = (w.action === "buy") === (w.type === "limit");   // buy limit e sell stop ficam abaixo
+      if (below ? v >= bid : v <= ask) throw new Error(`o preço tem de ficar ${below ? "abaixo" : "acima"} do atual`);
+      w.price = v;
+    }
+    else if (step === "sl" && skip) w.sl = null;
+    else if (/^tp/.test(step) && skip) w.tpsDone = true;
+    else if (step === "tp2" && t === MANUAL_TP_ALL) { w.tp = w.tps[0]; w.tps = []; w.tpsDone = true; }
+    else {
+      const v   = manualNum(t, step.toUpperCase());
+      const isTp = step !== "sl", up = (w.action === "buy") === isTp;
+      const prev = isTp && w.tps.length ? w.tps.at(-1) : await manualRef(w);
+      if (up ? v <= prev : v >= prev) throw new Error(`o ${step.toUpperCase()} tem de ficar ${up ? "acima" : "abaixo"} ${isTp && w.tps.length ? `do TP${w.tps.length}` : "da entrada"} ($${formatPrice(prev, w.symbol)})`);
+      if (isTp) { w.tps.push(v); w.tpsDone = w.tps.length === MANUAL_TP_SPLIT.length; }
+      else w.sl = v;
+    }
+  } catch (e) { error = e.message; }
+  await askManualStep(w, chatId, error);
+}
+
+async function handleManualOrder(text, chatId) {
+  const parts = String(text || "").trim().split(/\s+/);
+  const cmd   = /^\/buy3/i.test(parts[0]) ? "/buy3" : "/sell3";
+  if (CONFIG.paperTrading) { await sendTelegram(`📋 <b>Bot v3</b> — ${cmd} só funciona em modo LIVE (atual: paper)`, chatId); return; }
+  if (parts[1]?.toLowerCase() === "confirmar") { await confirmManualOrder((parts[2] || "").toUpperCase(), cmd.slice(1, -1), chatId); return; }
+  try {
+    // Por HTTP (/command) não há quem responda às perguntas: só o comando completo.
+    if (parts.length <= 2 && chatId) {
+      const w = { action: cmd.slice(1, -1), symbol: null, usd: null, type: null, price: null, tp: null, tps: [], tpsDone: false, sl: undefined };
+      if (parts[1]) await setManualSymbol(w, parts[1]);
+      await askManualStep(w, chatId);
+      return;
+    }
+    const spec = parseManualOrder(text);
+    if (!spec.type && !chatId) throw new Error("falta o tipo: market, limit PREÇO ou stop PREÇO");
+    if (!spec.type) {
+      const w = { ...spec, symbol: null, sl: spec.sl ?? undefined, tpsDone: !!(spec.tps.length || spec.tp) };
+      await setManualSymbol(w, spec.symbol);
+      await askManualStep(w, chatId);
+      return;
+    }
+    await showManualPreview(spec, chatId);
+  } catch (e) {
+    await sendTelegram(`⚠️ <b>${cmd}</b> — ${e.message.includes("<code>") ? e.message : escHtml(e.message)}\n\n${manualUsage(cmd)}`, chatId);
+  }
+}
+
+// ── TPs escalonados (tp1/tp2/tp3) ────────────────────────────────────────────
+// TP1 fecha 30% da posição, TP2 mais 50%, TP3 o resto. A BingX só aceita UM TP anexado à
+// ordem de entrada, por isso estes são ordens próprias, enviadas depois de a entrada
+// encher: logo a seguir no market; pelo checkManualTps quando uma limit/stop encher.
+const MANUAL_TP_SPLIT = [0.3, 0.5, 0.2];
+const MANUAL_TPS_FILE = path.join(DATA_DIR, "manual-tps.json");
+let manualTps = [];   // [{ orderId, sym, side, tps, chatId, misses, placing }]
+
+function loadManualTps() {
+  try { if (existsSync(MANUAL_TPS_FILE)) manualTps = JSON.parse(readFileSync(MANUAL_TPS_FILE, "utf8")); } catch { manualTps = []; }
+  if (!Array.isArray(manualTps)) manualTps = [];
+}
+function saveManualTps() {
+  try { writeFileSync(MANUAL_TPS_FILE, JSON.stringify(manualTps, null, 2)); }
+  catch (e) { console.log(`  ⚠️  manual-tps: não gravado (${e.message})`); }
+}
+
+// Quantidade de cada TP. Arredonda o ACUMULADO (30%, 80%), para os arredondamentos não se
+// somarem; o TP3 leva tudo o que sobra.
+function splitTpQty(qty, n, qtyStep) {
+  const floor = x => Math.floor(x / qtyStep + 1e-9) * qtyStep;
+  const out = [];
+  let frac = 0, used = 0;
+  for (let i = 0; i < n; i++) {
+    frac += MANUAL_TP_SPLIT[i];
+    const upTo = i === MANUAL_TP_SPLIT.length - 1 ? qty : floor(qty * frac);
+    out.push(upTo - used);
+    used = upTo;
+  }
+  return out;
+}
+
+// Coloca os TPs da entrada `executed`. Devolve o texto para o Telegram; nunca lança — a
+// posição já existe, e um TP recusado não pode impedir os outros.
+async function placeManualTps(sym, side, tps, executed) {
+  let pos = null;
+  for (let i = 0; i < 3 && !pos; i++) {   // a posição pode demorar a aparecer depois do fill
+    if (i) await new Promise(r => setTimeout(r, 1500));
+    try { pos = (await getOpenPositionsFor(sym)).find(x => x.side === side) || null; } catch {}
+  }
+  if (!pos) return "🚨 <b>TPs NÃO colocados</b>: não encontrei a posição aberta. Verifica em /pos3.";
+
+  const { qtyStep, tickSize } = await getInstrumentInfo(sym);
+  const decimals = Math.max(0, Math.round(-Math.log10(qtyStep)));
+  const qty   = Math.min(executed, pos.size);
+  const parts = splitTpQty(qty, tps.length, qtyStep);
+  const lines = [];
+  let failed = false;
+  for (let i = 0; i < tps.length; i++) {
+    const price = roundToTick(tps[i], tickSize);
+    // O TP3 fecha a posição inteira (closePosition) — a não ser que ela já tivesse mais do
+    // que esta entrada: aí só fecha a parte desta.
+    const whole = i === MANUAL_TP_SPLIT.length - 1 && pos.size <= qty * 1.0001;
+    const q     = (whole ? pos.size : parts[i]).toFixed(decimals);
+    const label = `TP${i + 1} $${formatPrice(tps[i], sym)} (${parts[i].toFixed(decimals)})`;
+    if (!(parts[i] > 0)) { lines.push(`❌ ${label}: quantidade abaixo do mínimo`); failed = true; continue; }
+    try {
+      await bxRequest("POST", "/openApi/swap/v2/trade/order", {
+        symbol: toBingxSymbol(sym), side: side === "Buy" ? "SELL" : "BUY", positionSide: psideClose(side),
+        type: "TAKE_PROFIT_MARKET", stopPrice: price, quantity: q, workingType: "CONTRACT_PRICE",
+        ...(whole ? { closePosition: "true" } : reduceOnlyFlag()),
+      });
+      lines.push(`🎯 ${label}`);
+    } catch (e) {
+      failed = true;
+      lines.push(`${bxRejected(e) ? "❌" : "❓"} ${label}: ${bxRejected(e) ? "recusado" : "não sei se entrou"} — ${escHtml(e.message)}`);
+    }
+  }
+  return lines.join("\n") + (failed ? "\n🚨 <b>Nem todos os TPs ficaram colocados</b> — confirma em /pos3 e na app." : "");
+}
+
+// Entradas limit/stop do /buy3 e /sell3 à espera de encher, com TPs para colocar depois.
+// O id de uma ordem por gatilho continua válido depois de disparar (devolve a ordem que
+// ela gerou), por isso o mesmo getOrderInfo serve para as duas.
+async function checkManualTps() {
+  for (const w of [...manualTps]) {
+    if (symbolBusy(w.sym)) continue;
+    const drop = () => { manualTps = manualTps.filter(x => x !== w); saveManualTps(); };
+    const head = `<b>Bot v3 ${prettySymbol(w.sym)}</b> ${w.side === "Buy" ? "LONG" : "SHORT"}`;
+    if (w.placing) {   // o processo morreu a meio da colocação: repetir podia duplicar TPs
+      drop();
+      await sendTelegram(`🚨 ${head} — reiniciei a meio da colocação dos TPs. Confirma em /pos3 e na app quais ficaram.`, w.chatId);
+      continue;
+    }
+    const info = await getOrderInfo(w.sym, w.orderId);
+    if (!info.status) {
+      w.misses = (w.misses || 0) + 1;
+      if (w.misses === 40) await sendTelegram(`⚠️ ${head} — há 10 min que não consigo ler a ordem ${w.orderId}. Os TPs dela ainda não foram colocados; continuo a tentar.`, w.chatId);
+      continue;
+    }
+    w.misses = 0;
+    const ended = info.status === "Filled" || info.status === "Cancelled" || info.status === "Deactivated";
+    if (!ended) continue;   // à espera, ou a encher aos bocados: os TPs vão quando acabar
+    if (!(info.executedQty > 0)) {
+      // Cheia mas sem quantidade legível não é "não encheu": lê outra vez no próximo tick.
+      if (info.status !== "Filled") { console.log(`  ✖ TPs de ${w.sym}: ordem ${w.orderId} cancelada sem encher`); drop(); }
+      continue;
+    }
+    await withSymbolLock(w.sym, async () => {
+      w.placing = true; saveManualTps();
+      const txt = await placeManualTps(w.sym, w.side, w.tps, info.executedQty);
+      drop();
+      console.log(`  🎯 ${w.sym}: entrada ${w.orderId} encheu (${info.executedQty}) — TPs processados`);
+      await sendTelegram(`✅ ${head} — entrada cheia (${info.executedQty})\n${txt}`, w.chatId);
+    });
+  }
+}
+
 // Segundo passo do /target3 quando o valor não veio no comando: o bot fica à espera da
 // próxima mensagem do chat (texto sem "/"), que o poller encaminha para aqui.
 const PENDING_INPUT_TTL_MS = 2 * 60 * 1000;
@@ -1570,6 +2148,13 @@ async function handlePendingInput(text, chatId) {
   const pend = pendingInput.get(chatId);
   if (!pend) return false;
   pendingInput.delete(chatId);
+  if (pend.kind === "manual") {
+    const cmd = `/${pend.w.action}3`;
+    if (Date.now() > pend.expires) { await sendTelegram(`⌛ O pedido expirou, nada foi enviado — repete <code>${cmd}</code>`, chatId); return true; }
+    if (/^cancel/i.test(text) || text.startsWith("❌")) { await sendTelegram(`❌ ${cmd} cancelado — nada foi enviado`, chatId); return true; }
+    await handleManualInput(pend, text, chatId);
+    return true;
+  }
   if (Date.now() > pend.expires) { await sendTelegram(`⌛ Pedido de target expirou — repete <code>/target3 ${pend.symbol}</code>`, chatId); return true; }
   if (/cancel/i.test(text) || text.startsWith("❌")) { await sendTelegram(`❌ Target cancelado`, chatId); return true; }
   const v = parseFloat(text.replace(",", ".").replace(/[€$\s]/g, ""));
@@ -2441,6 +3026,8 @@ async function startTelegramPolling() {
       { command: "stats365", description: "📈 PnL últimos 365 dias (por mês)" },
       { command: "fees3", description: "🧾 Taxas: maker vs taker e total pago" },
       { command: "commit3", description: "💰 Listar símbolos com ganho p/ encaixar (ou /commit3 SYMBOL)" },
+      { command: "buy3", description: "🟢 Abrir LONG, passo a passo (ou /buy3 BTCUSDT 1000 market)" },
+      { command: "sell3", description: "🔴 Abrir SHORT, passo a passo (ou /sell3 BTCUSDT 1000 market)" },
       { command: "close3", description: "✂️ Fechar posição (ou /close3 SYMBOL [qty] p/ parcial)" },
       { command: "target3", description: "🎯 Encaixar quando o PnL chegar a X (ou /target3 SYMBOL 20)" },
       { command: "wait3", description: "⏳ Ordens pendentes (por executar)" },
@@ -3665,7 +4252,7 @@ async function getProtectionOrders(symbol, side = null, size = 0) {
       orders = orders.filter(o => String(o.positionSide).toUpperCase() === want);
     }
     const { total: sl, partials } = splitStops(orders, size);
-    const tp    = orders.find(o => o.type === "TAKE_PROFIT_MARKET" || o.type === "TAKE_PROFIT");
+    const { total: tp } = splitTps(orders, size, side !== "Sell");
     const trail = orders.find(o => o.type === "TRAILING_STOP_MARKET");
     return {
       slPrice:      sl    ? parseFloat(sl.stopPrice || sl.price || "0") : 0,
@@ -4024,7 +4611,8 @@ function formatPrice(value, symbol = null) {
 function roundToTick(price, tickSize) {
   if (!price || price <= 0) return "0";
   if (!tickSize || tickSize <= 0) return formatPrice(price);
-  const decimals = (tickSize.toString().split(".")[1] || "").length;
+  // 1e-7 escreve-se "1e-7", sem ponto: contar casas na string dava 0 e o preço virava "0".
+  const decimals = tickSize < 1e-6 ? Math.round(-Math.log10(tickSize)) : (tickSize.toString().split(".")[1] || "").length;
   const rounded  = Math.round(price / tickSize) * tickSize;
   return rounded.toFixed(decimals);
 }
@@ -4150,7 +4738,7 @@ app.get("/trades", (req, res) => {
 // envia, por isso mandar "/pnl3" com o token do bot não dispara nada.
 //
 // Por defeito só aceita comandos de LEITURA. O segredo é o mesmo do /webhook, e quem o
-// tiver podia senão fechar posições (/close3) ou encaixar lucros (/commit3) com um
+// tiver podia senão abrir (/buy3, /sell3) e fechar posições (/close3) ou encaixar lucros (/commit3) com um
 // pedido HTTP. COMMAND_ENDPOINT_ALLOW_ALL=true abre os restantes, se for isso que queres.
 const COMMAND_READONLY = new Set(["/pnl3", "/pos3", "/wait3", "/stats7", "/stats30", "/stats365", "/fees3"]);
 
@@ -4814,6 +5402,7 @@ loadSymbolState();
 loadTargets();
 loadRatchets();
 loadGuards();
+loadManualTps();
 loadFills();
 
 // ─── Prova de persistência ───────────────────────────────────────────────────
@@ -4900,6 +5489,10 @@ app.listen(PORT, () => {
   // watches are serviced; breakout auto-detection is still gated by TRAILING_REENTRY_ENABLED.
   setInterval(nonOverlapping("Re-entry checker", checkTrailingReentries), 60 * 1000);
   console.log(`🔁 Re-entry checker ativo (1min) — breakout: ${CONFIG.trailingReentryEnabled ? "on" : "off"} | pullback /commit3: on`);
+
+  // TPs escalonados das entradas limit/stop do /buy3 e /sell3 (sem entradas à espera não faz nada)
+  setInterval(nonOverlapping("TPs manuais", checkManualTps), 15 * 1000);
+  if (manualTps.length) console.log(`🎯 TPs à espera da entrada: ${manualTps.map(w => w.sym).join(", ")}`);
 
   // Position poller: auto-commit + /target3. Always on (targets can be set at any time;
   // the tick is a no-op when neither applies).
