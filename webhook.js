@@ -1185,6 +1185,11 @@ async function handleTelegramCommand(text, chatId) {
   }
 
   // /buy3 | /sell3 SYMBOL USDT market|limit PREÇO|stop PREÇO [sl PREÇO] [tp PREÇO]
+  if (cmd === "/prot3") {
+    await handleProt(text, chatId);
+    return;
+  }
+
   if (cmd === "/buy3" || cmd === "/sell3") {
     await handleManualOrder(text, chatId);
     return;
@@ -2065,7 +2070,8 @@ function splitTpQty(qty, n, qtyStep) {
 
 // Coloca os TPs da entrada `executed`. Devolve o texto para o Telegram; nunca lança — a
 // posição já existe, e um TP recusado não pode impedir os outros.
-async function placeManualTps(sym, side, tps, executed) {
+// single: um só TP que fecha a posição inteira (o tp sem número).
+async function placeManualTps(sym, side, tps, executed, { single = false } = {}) {
   let pos = null;
   for (let i = 0; i < 3 && !pos; i++) {   // a posição pode demorar a aparecer depois do fill
     if (i) await new Promise(r => setTimeout(r, 1500));
@@ -2076,16 +2082,16 @@ async function placeManualTps(sym, side, tps, executed) {
   const { qtyStep, tickSize } = await getInstrumentInfo(sym);
   const decimals = Math.max(0, Math.round(-Math.log10(qtyStep)));
   const qty   = Math.min(executed, pos.size);
-  const parts = splitTpQty(qty, tps.length, qtyStep);
+  const parts = single ? [qty] : splitTpQty(qty, tps.length, qtyStep);
   const lines = [];
   let failed = false;
   for (let i = 0; i < tps.length; i++) {
     const price = roundToTick(tps[i], tickSize);
     // O TP3 fecha a posição inteira (closePosition) — a não ser que ela já tivesse mais do
     // que esta entrada: aí só fecha a parte desta.
-    const whole = i === MANUAL_TP_SPLIT.length - 1 && pos.size <= qty * 1.0001;
+    const whole = (single || i === MANUAL_TP_SPLIT.length - 1) && pos.size <= qty * 1.0001;
     const q     = (whole ? pos.size : parts[i]).toFixed(decimals);
-    const label = `TP${i + 1} $${formatPrice(tps[i], sym)} (${parts[i].toFixed(decimals)})`;
+    const label = `TP${single ? "" : i + 1} $${formatPrice(tps[i], sym)} (${parts[i].toFixed(decimals)})`;
     if (!(parts[i] > 0)) { lines.push(`❌ ${label}: quantidade abaixo do mínimo`); failed = true; continue; }
     try {
       await bxRequest("POST", "/openApi/swap/v2/trade/order", {
@@ -2100,6 +2106,254 @@ async function placeManualTps(sym, side, tps, executed) {
     }
   }
   return lines.join("\n") + (failed ? "\n🚨 <b>Nem todos os TPs ficaram colocados</b> — confirma em /pos3 e na app." : "");
+}
+
+// ─── /prot3 — SL e TPs de uma posição que já está aberta ─────────────────────
+// Para posições abertas na app (ou por um alerta), que não passaram pelo /buy3. Define ou
+// substitui o SL e os TPs (tp1/tp2/tp3 = 30%, mais 50%, o resto; ou um tp que fecha tudo).
+// O que não for indicado fica como está. Pede confirmação, como o /buy3.
+const protOrders = new Map();   // código → { w, chatId, expires, size }
+const PROT_KEEP_TP = "Manter TPs", PROT_DEL_TP = "Remover TPs", PROT_KEEP_SL = "Manter SL", PROT_DEL_SL = "Remover SL";
+
+// As ordens de TP de um lado da posição (para mostrar e para cancelar ao substituir).
+async function getSideTpOrders(sym, side) {
+  const d = await bxRequest("GET", "/openApi/swap/v2/trade/openOrders", { symbol: toBingxSymbol(sym) });
+  const want = side === "Sell" ? "SHORT" : "LONG";
+  return (d?.orders || []).filter(o => /^TAKE_PROFIT/.test(o.type || "") &&
+    (POSITION_MODE !== "hedge" || String(o.positionSide).toUpperCase() === want));
+}
+
+async function protPosition(w) {
+  const pos = (await getOpenPositionsFor(w.sym)).find(p => p.side === w.side) || null;
+  if (!pos) throw new Error(`já não há ${w.side === "Buy" ? "LONG" : "SHORT"} aberto em ${prettySymbol(w.sym)}`);
+  return pos;
+}
+
+// Valida os níveis contra o preço ATUAL (um TP ou SL já ultrapassado disparava no instante)
+// e se a posição dá para dividir. Lança uma mensagem legível.
+async function protValidate(w, pos) {
+  const isLong = w.side === "Buy", mk = pos.markPrice, px = v => `$${formatPrice(v, w.sym)}`;
+  const tps = w.tpMode === "set" ? (w.tp ? [w.tp] : w.tps) : [];
+  tps.forEach((t, i) => {
+    const prev = i ? tps[i - 1] : mk;
+    if (isLong ? t <= prev : t >= prev) throw new Error(`o TP${tps.length > 1 ? i + 1 : ""} ${px(t)} tem de ficar ${isLong ? "acima" : "abaixo"} ${i ? `do TP${i}` : "do preço atual"} (${px(prev)})`);
+  });
+  if (w.slMode === "set" && (isLong ? w.sl >= mk : w.sl <= mk)) throw new Error(`o SL ${px(w.sl)} tem de ficar ${isLong ? "abaixo" : "acima"} do preço atual (${px(mk)})`);
+  if (tps.length > 1) {
+    const { minQty, qtyStep, minNotional } = await getInstrumentInfo(w.sym);
+    splitTpQty(pos.size, tps.length, qtyStep).forEach((q, i) => {
+      if (q < minQty * (1 - 1e-9) || q * mk < (minNotional || 0)) throw new Error(`posição pequena demais para dividir: o TP${i + 1} fecharia só ${q} (mínimo da BingX). Usa um só tp.`);
+    });
+  }
+}
+
+function protCommandLine(w) {
+  return [`/prot3 ${w.sym} ${w.side === "Buy" ? "long" : "short"}`,
+    w.tpMode === "remove" ? "tp off" : w.tpMode === "set" ? (w.tp ? `tp ${w.tp}` : w.tps.map((t, i) => `tp${i + 1} ${t}`).join(" ")) : "",
+    w.slMode === "remove" ? "sl off" : w.slMode === "set" ? `sl ${w.sl}` : ""].filter(Boolean).join(" ");
+}
+
+async function protPreview(w, chatId) {
+  const pos   = await protPosition(w);
+  await protValidate(w, pos);
+  const sideT = w.side === "Buy" ? "LONG" : "SHORT", px = v => `$${formatPrice(v, w.sym)}`;
+  const fees  = await getCommissionRates();
+  const val   = (lvl, q) => fmtUsd(stopValue(pos, lvl, q, fees));
+  const cur   = await getSideTpOrders(w.sym, w.side);
+  const { all: curTps } = splitTps(cur, pos.size, w.side === "Buy");
+  const tpLine = (x, i, a) => {
+    const q = x.qty || Math.max(0, +(pos.size - a.slice(0, i).reduce((s, y) => s + y.qty, 0)).toFixed(8));
+    return `TP${a.length > 1 ? i + 1 : ""} ${px(x.price)} (${+q.toFixed(8)}) → ${val(x.price, q)}`;
+  };
+  const { qtyStep } = await getInstrumentInfo(w.sym);
+  const newTps = w.tpMode !== "set" ? [] : w.tp ? [{ price: w.tp, qty: 0 }]
+    : splitTpQty(pos.size, w.tps.length, qtyStep).map((q, i) => ({ price: w.tps[i], qty: i === MANUAL_TP_SPLIT.length - 1 ? 0 : q }));
+  const left = w.tpMode === "set" && !w.tp ? pos.size - splitTpQty(pos.size, w.tps.length, qtyStep).reduce((a, b) => a + b, 0) : 0;
+
+  const changes = [];
+  if (w.slMode === "set")    changes.push(`🛡 SL → <b>${px(w.sl)}</b> → ${val(w.sl, totalStopQty(pos, w.sl).qty)}${pos.stopLoss > 0 ? ` <i>(era ${px(pos.stopLoss)})</i>` : ""}`);
+  if (w.slMode === "remove") changes.push(`🛡 SL → <b>removido</b> ⚠️ a posição fica sem SL${CONFIG.guardEnabled ? ` (a guarda ${CONFIG.guardAutoStop ? "coloca um" : "avisa"} após ${CONFIG.guardNakedMinutes} min)` : ""}`);
+  if (w.tpMode === "set")    changes.push(`🎯 TPs${curTps.length ? " (substituem os atuais)" : ""}:\n${newTps.map((x, i, a) => "   " + tpLine(x, i, a)).join("\n")}` +
+                                          (newTps.length > 1 ? `\n   Σ se todos dispararem: <b>${fmtUsd(newTps.map((x, i, a) => stopValue(pos, x.price, x.qty || Math.max(0, pos.size - a.slice(0, i).reduce((s, y) => s + y.qty, 0)), fees)).reduce((a, b) => a + b, 0))}</b>` : "") +
+                                          (left > qtyStep / 2 ? `\n   ⚠️ ${Math.round(100 * left / pos.size)}% fica sem TP` : ""));
+  if (w.tpMode === "remove") changes.push(`🎯 TPs → <b>removidos</b>`);
+  if (!changes.length) { await sendTelegram(`ℹ️ <b>${prettySymbol(w.sym)} ${sideT}</b> — nada para mudar.`, chatId); return; }
+
+  const notes = [];
+  if (w.slMode === "set") notes.push("O ratchet passa a seguir o melhor preço à distância deste SL (como numa edição na app).");
+  if (pos.partialStops?.length && w.slMode !== "keep") notes.push(`Os ${pos.partialStops.length} SL parciais ficam como estão.`);
+  if (manualTps.some(x => x.sym === w.sym && x.side === w.side)) notes.push("Há uma entrada /buy3 à espera neste par com TPs próprios: serão colocados quando ela encher.");
+
+  for (const [k, v] of protOrders) if (Date.now() > v.expires || v.chatId === chatId) protOrders.delete(k);
+  const code = crypto.randomBytes(3).toString("hex").toUpperCase();
+  protOrders.set(code, { w, chatId, expires: Date.now() + MANUAL_CONFIRM_TTL_MS, size: pos.size });
+  await sendTelegramKeyboard(
+    `🛡 <b>${prettySymbol(w.sym)} ${sideT}</b> — ${pos.size} @ ${px(pos.avgPrice)} | atual ${px(pos.markPrice)} | PnL ${fmtUsd(pos.unrealizedPnl)}\n` +
+    `Agora: SL ${pos.stopLoss > 0 ? `${px(pos.stopLoss)}` : "—"} | ${curTps.length ? curTps.map(tpLine).join(" | ") : "TP —"}\n\n` +
+    `<b>Muda:</b>\n${changes.join("\n")}\n` + (notes.length ? `\n<i>${notes.join("\n")}</i>\n` : "") +
+    `\n<i>Válido 60s. Nada foi alterado ainda.</i>`,
+    [[`/prot3 confirmar ${code}`], ["❌ Cancelar"]], chatId);
+}
+
+async function protConfirm(code, chatId) {
+  const m = protOrders.get(code);
+  if (!m || m.chatId !== chatId || Date.now() > m.expires) {
+    if (m) protOrders.delete(code);
+    await sendTelegram(`⌛ Essa confirmação expirou ou já foi usada — <b>nada foi alterado</b>. Repete o /prot3.`, chatId);
+    return;
+  }
+  protOrders.delete(code);   // antes de qualquer await: um toque duplo não passa daqui
+  const { w } = m, head = `🛡 <b>Bot v3 ${prettySymbol(w.sym)} ${w.side === "Buy" ? "LONG" : "SHORT"}</b>`;
+  await withSymbolLock(w.sym, async () => {
+    const out = [];
+    try {
+      const pos = await protPosition(w);
+      if (Math.abs(pos.size - m.size) > m.size * 1e-6) throw new Error("o tamanho da posição mudou desde o resumo — repete o /prot3");
+      await protValidate(w, pos);   // com o preço de agora
+
+      // SL primeiro: é a proteção que mais importa. cancelReplace troca-o sem deixar a
+      // posição a descoberto entre o cancelamento e a colocação.
+      if (w.slMode === "set") {
+        const { tickSize } = await getInstrumentInfo(w.sym);
+        const slStr = roundToTick(w.sl, tickSize);
+        try { await replaceStopLoss(w.sym, pos, slStr, pos.slOrderId); out.push(`✅ SL em $${formatPrice(slStr, w.sym)}`); }
+        catch (e) { out.push(`❌ SL não alterado: ${escHtml(e.message)}`); }
+      } else if (w.slMode === "remove" && pos.slOrderId) {
+        out.push((await cancelOrder(w.sym, pos.slOrderId)) ? "✅ SL removido" : "❌ SL não removido — vê na app");
+      }
+
+      if (w.tpMode === "set" || w.tpMode === "remove") {
+        // Os antigos saem antes de os novos entrarem; se algum não sair, os novos não são
+        // colocados — ficavam TPs a mais, a fechar mais do que a posição tem.
+        const old = await getSideTpOrders(w.sym, w.side);
+        const stuck = [];
+        for (const o of old) if (!(await cancelOrder(w.sym, o.orderId))) stuck.push(`$${formatPrice(o.stopPrice, w.sym)}`);
+        if (stuck.length) out.push(`❌ Não consegui cancelar ${stuck.length} TP antigo(s) (${stuck.join(", ")}) — os novos NÃO foram colocados. Vê na app.`);
+        else if (w.tpMode === "remove") out.push(old.length ? `✅ ${old.length} TP(s) removido(s)` : "ℹ️ Não havia TPs");
+        else {
+          if (old.length) out.push(`🗑 ${old.length} TP(s) antigo(s) cancelado(s): ${old.map(o => `$${formatPrice(o.stopPrice, w.sym)}`).join(", ")}`);
+          out.push(await placeManualTps(w.sym, w.side, w.tp ? [w.tp] : w.tps, pos.size, { single: !!w.tp }));
+        }
+      }
+      console.log(`  🛡 /prot3 ${w.sym} ${w.side}: ${out.join(" | ").replace(/<[^>]+>/g, "")}`);
+      await sendTelegram(`${head}\n${out.join("\n")}\n\nConfirma em /pos3.`, chatId);
+    } catch (e) {
+      await sendTelegram(`${head}\n${out.length ? out.join("\n") + "\n" : ""}❌ ${e.message.includes("<code>") ? e.message : escHtml(e.message)}`, chatId);
+    }
+  });
+}
+
+function protNextStep(w) {
+  if (!w.tpMode && !w.tpsDone) return `tp${w.tps.length + 1}`;
+  if (w.tpMode === "set" && !w.tpsDone) return `tp${w.tps.length + 1}`;
+  if (!w.slMode) return "sl";
+  return null;
+}
+
+async function askProtStep(w, chatId, error = "") {
+  const step = protNextStep(w);
+  if (!step) {
+    try { await protPreview(w, chatId); }
+    catch (e) { await sendTelegram(`⚠️ <b>/prot3</b> — ${escHtml(e.message)}\n\nNada foi alterado. Corrige e repete numa linha:\n<code>${protCommandLine(w)}</code>`, chatId); }
+    return;
+  }
+  const pos = await protPosition(w);
+  const cur = await getSideTpOrders(w.sym, w.side);
+  const isLong = w.side === "Buy", px = v => `$${formatPrice(v, w.sym)}`;
+  const Q = {
+    tp1: [`Preço do <b>TP1</b>? Fecha 30%`, cur.length ? [[PROT_KEEP_TP, PROT_DEL_TP]] : [[MANUAL_SKIP]]],
+    tp2: [`Preço do <b>TP2</b>? Fecha mais 50%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
+    tp3: [`Preço do <b>TP3</b>? Fecha o resto`, [[MANUAL_SKIP]]],
+    sl:  [`Preço do <b>SL</b>? <i>(${isLong ? "abaixo" : "acima"} do preço atual)</i>`, pos.stopLoss > 0 ? [[PROT_KEEP_SL, PROT_DEL_SL]] : [[MANUAL_SKIP]]],
+  }[step];
+  pendingInput.set(chatId, { kind: "prot", w, step, expires: Date.now() + PENDING_INPUT_TTL_MS });
+  const now = step === "tp1" || step === "sl"
+    ? `\n<i>Agora: SL ${pos.stopLoss > 0 ? px(pos.stopLoss) : "—"} | TP ${cur.length ? splitTps(cur, pos.size, isLong).all.map(x => px(x.price)).join(", ") : "—"}</i>` : "";
+  await sendTelegramKeyboard(`${error ? `⚠️ ${escHtml(error)}\n\n` : ""}<b>🛡 ${prettySymbol(w.sym)} ${isLong ? "LONG" : "SHORT"}</b> · preço ${px(pos.markPrice)}${now}\n${Q[0]}`, [...Q[1], [MANUAL_CANCEL]], chatId);
+}
+
+async function handleProtInput(pend, text, chatId) {
+  const { w, step } = pend;
+  let error = "";
+  try {
+    const t = text.trim(), skip = t === MANUAL_SKIP || /^saltar$/i.test(t);
+    if (step === "sl") {
+      if (skip || t === PROT_KEEP_SL) w.slMode = "keep";
+      else if (t === PROT_DEL_SL) w.slMode = "remove";
+      else {
+        const v = manualNum(t, "SL"), pos = await protPosition(w), isLong = w.side === "Buy";
+        if (isLong ? v >= pos.markPrice : v <= pos.markPrice) throw new Error(`o SL tem de ficar ${isLong ? "abaixo" : "acima"} do preço atual ($${formatPrice(pos.markPrice, w.sym)})`);
+        w.sl = v; w.slMode = "set";
+      }
+    }
+    else if (t === PROT_KEEP_TP || (step === "tp1" && skip)) { w.tpMode = "keep"; w.tpsDone = true; }
+    else if (t === PROT_DEL_TP) { w.tpMode = "remove"; w.tpsDone = true; }
+    else if (step === "tp2" && t === MANUAL_TP_ALL) { w.tp = w.tps[0]; w.tps = []; w.tpsDone = true; }
+    else if (skip) w.tpsDone = true;
+    else {
+      const v = manualNum(t, step.toUpperCase()), isLong = w.side === "Buy";
+      const prev = w.tps.length ? w.tps.at(-1) : (await protPosition(w)).markPrice;
+      if (isLong ? v <= prev : v >= prev) throw new Error(`o ${step.toUpperCase()} tem de ficar ${isLong ? "acima" : "abaixo"} ${w.tps.length ? `do TP${w.tps.length}` : "do preço atual"} ($${formatPrice(prev, w.sym)})`);
+      w.tps.push(v); w.tpMode = "set"; w.tpsDone = w.tps.length === MANUAL_TP_SPLIT.length;
+    }
+  } catch (e) { error = e.message; }
+  try { await askProtStep(w, chatId, error); }
+  catch (e) { await sendTelegram(`❌ <b>/prot3</b> — ${escHtml(e.message)}`, chatId); }
+}
+
+// /prot3                                  → menu com as posições abertas
+// /prot3 SYMBOL [long|short]              → pergunta TP1, TP2, TP3 e SL
+// /prot3 SYMBOL [long|short] tp1 P tp2 P tp3 P sl P | tp P | tp off | sl off → resumo direto
+async function handleProt(text, chatId) {
+  const parts = String(text || "").trim().split(/\s+/);
+  if (CONFIG.paperTrading) { await sendTelegram(`📋 <b>Bot v3</b> — /prot3 só funciona em modo LIVE (atual: paper)`, chatId); return; }
+  if (parts[1]?.toLowerCase() === "confirmar") { await protConfirm((parts[2] || "").toUpperCase(), chatId); return; }
+  try {
+    if (!parts[1]) {
+      const positions = await getAllOpenPositions();
+      if (!positions.length) { await sendTelegram(`📭 <b>Bot v3</b> — Sem posições abertas`, chatId); return; }
+      await attachProtections(positions);
+      const dup = new Set(positions.filter((p, i, a) => a.findIndex(x => x.symbol === p.symbol) !== i).map(p => p.symbol));
+      const sideOf = p => p.side === "Buy" ? "long" : "short";
+      await sendTelegramKeyboard(`🛡 <b>SL e TPs</b> — que posição?\n` + positions.map(p =>
+        `${p.unrealizedPnl >= 0 ? "🟢" : "🔴"} <b>${prettySymbol(p.symbol)}</b> ${sideOf(p).toUpperCase()} | SL ${p.stopLoss > 0 ? `$${formatPrice(p.stopLoss, p.symbol)}` : "—"} | TP ${(p.takeProfits || []).length ? p.takeProfits.map(x => `$${formatPrice(x.price, p.symbol)}`).join(", ") : "—"}`).join("\n"),
+        positions.map(p => [`/prot3 ${p.symbol}${dup.has(p.symbol) ? ` ${sideOf(p)}` : ""}`]).concat([[MANUAL_CANCEL]]), chatId);
+      return;
+    }
+    if (!/^[A-Za-z0-9-]+$/.test(parts[1])) throw new Error(`par inválido: "${parts[1]}"`);
+    const sym = await resolveManualSymbol(parts[1].toUpperCase());
+    const rest = parts.slice(2);
+    let sideArg = null;
+    if (/^(long|short)$/i.test(rest[0] || "")) sideArg = rest.shift().toLowerCase();
+    const pos = await resolvePositionOrAsk(sym, sideArg, chatId, "/prot3", "configurar");
+    if (!pos) return;
+    const w = { sym, side: pos.side, tps: [], tp: null, tpMode: null, tpsDone: false, slMode: null, sl: null };
+    if (!rest.length) {
+      if (!chatId) throw new Error("por HTTP só com os valores: /prot3 PAR [long|short] tp1 P tp2 P tp3 P sl P");
+      await askProtStep(w, chatId);
+      return;
+    }
+    for (let i = 0; i < rest.length; i++) {
+      const k = rest[i].toLowerCase(), v = rest[++i];
+      if (v === undefined) throw new Error(`falta o valor de ${k}`);
+      const off = /^(off|0|remover)$/i.test(v);
+      if (k === "sl") { if (w.slMode) throw new Error("sl repetido"); if (off) w.slMode = "remove"; else { w.sl = manualNum(v, "SL"); w.slMode = "set"; } }
+      else if (k === "tp") { if (w.tpMode) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois"); if (off) w.tpMode = "remove"; else { w.tp = manualNum(v, "TP"); w.tpMode = "set"; } }
+      else if (/^tp[123]$/.test(k)) {
+        if (w.tp || w.tpMode === "remove") throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois");
+        const n = +k[2] - 1;
+        if (w.tps[n]) throw new Error(`${k} repetido`);
+        w.tps[n] = manualNum(v, k.toUpperCase()); w.tpMode = "set";
+      } else throw new Error(`não percebi "${rest[i - 1]}"`);
+    }
+    for (let n = 0; n < w.tps.length; n++) if (!w.tps[n]) throw new Error(`falta o tp${n + 1}`);
+    w.tpMode ||= "keep"; w.slMode ||= "keep"; w.tpsDone = true;
+    await protPreview(w, chatId);
+  } catch (e) {
+    await sendTelegram(`⚠️ <b>/prot3</b> — ${e.message.includes("<code>") ? e.message : escHtml(e.message)}\n\n` +
+      `<code>/prot3</code> — escolhe a posição e responde às perguntas\n<code>/prot3 BTCUSDT tp1 P tp2 P tp3 P sl P</code>\n<code>/prot3 BTCUSDT tp P</code> (um TP, fecha tudo) · <code>tp off</code> · <code>sl off</code>\n` +
+      `<i>O que não indicares fica como está. Com LONG e SHORT no mesmo par, junta long ou short a seguir ao par.</i>`, chatId);
+  }
 }
 
 // Entradas limit/stop do /buy3 e /sell3 à espera de encher, com TPs para colocar depois.
@@ -2153,6 +2407,12 @@ async function handlePendingInput(text, chatId) {
     if (Date.now() > pend.expires) { await sendTelegram(`⌛ O pedido expirou, nada foi enviado — repete <code>${cmd}</code>`, chatId); return true; }
     if (/^cancel/i.test(text) || text.startsWith("❌")) { await sendTelegram(`❌ ${cmd} cancelado — nada foi enviado`, chatId); return true; }
     await handleManualInput(pend, text, chatId);
+    return true;
+  }
+  if (pend.kind === "prot") {
+    if (Date.now() > pend.expires) { await sendTelegram(`⌛ O pedido expirou, nada foi alterado — repete <code>/prot3</code>`, chatId); return true; }
+    if (/^cancel/i.test(text) || text.startsWith("❌")) { await sendTelegram(`❌ /prot3 cancelado — nada foi alterado`, chatId); return true; }
+    await handleProtInput(pend, text, chatId);
     return true;
   }
   if (Date.now() > pend.expires) { await sendTelegram(`⌛ Pedido de target expirou — repete <code>/target3 ${pend.symbol}</code>`, chatId); return true; }
@@ -3028,6 +3288,7 @@ async function startTelegramPolling() {
       { command: "commit3", description: "💰 Listar símbolos com ganho p/ encaixar (ou /commit3 SYMBOL)" },
       { command: "buy3", description: "🟢 Abrir LONG, passo a passo (ou /buy3 BTCUSDT 1000 market)" },
       { command: "sell3", description: "🔴 Abrir SHORT, passo a passo (ou /sell3 BTCUSDT 1000 market)" },
+      { command: "prot3", description: "🛡 Definir/substituir SL e TPs de uma posição aberta" },
       { command: "close3", description: "✂️ Fechar posição (ou /close3 SYMBOL [qty] p/ parcial)" },
       { command: "target3", description: "🎯 Encaixar quando o PnL chegar a X (ou /target3 SYMBOL 20)" },
       { command: "wait3", description: "⏳ Ordens pendentes (por executar)" },
