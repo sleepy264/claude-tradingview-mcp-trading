@@ -1609,7 +1609,7 @@ function manualUsage(cmd) {
     `<code>${cmd} BTCUSDT 1000 limit PREÇO</code> — limite à espera ${up ? "abaixo" : "acima"} do mercado\n` +
     `<code>${cmd} BTCUSDT 1000 stop PREÇO</code> — entra a mercado se o preço ${up ? "subir" : "descer"} até lá\n` +
     `Opcional no fim: <code>sl PREÇO</code> e <code>tp PREÇO</code> (fecha tudo)\n` +
-    `Ou vários TPs: <code>tp1 P tp2 P tp3 P</code> — fecham 30%, mais 50%, e o resto\n` +
+    `Ou vários TPs: <code>tp1 P tp2 P tp3 P tp4 P</code> — fecham 30%, 40%, 15% e 15% (sem tp4, o tp3 fecha 30%)\n` +
     `<i>1000 = valor da posição em USDT. A margem depende da alavancagem definida na BingX.</i>`;
 }
 
@@ -1639,13 +1639,13 @@ function parseManualOrder(text) {
     } else if (w === "sl" || w === "tp") {
       if (out[w]) throw new Error(`${w} repetido`);
       out[w] = num(parts[++i], w.toUpperCase());
-    } else if (/^tp[123]$/.test(w)) {
+    } else if (/^tp[1-4]$/.test(w)) {
       const k = +w[2] - 1;
       if (out.tps[k]) throw new Error(`${w} repetido`);
       out.tps[k] = num(parts[++i], w.toUpperCase());
     } else throw new Error(`não percebi "${parts[i]}"`);
   }
-  if (out.tps.length && out.tp) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois");
+  if (out.tps.length && out.tp) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3/tp4, não os dois");
   for (let k = 0; k < out.tps.length; k++) if (!out.tps[k]) throw new Error(`falta o tp${k + 1}`);
   return out;
 }
@@ -1951,8 +1951,9 @@ async function askManualStep(w, chatId, error = "") {
     type:   [`Como entrar?\n<b>Mercado</b>: já (tenta maker ${MANUAL_MAKER_MS / 1000}s)\n<b>Limit</b>: espera ${bad} do preço atual\n<b>Stop</b>: entra se o preço ${isBuy ? "subir" : "descer"} até lá`, [Object.keys(MANUAL_TYPE_BTN)]],
     price:  [`Preço do ${w.type}? <i>(${w.type === "limit" ? bad : good} do atual)</i>`, []],
     tp1:    [`Preço do <b>TP1</b>? Fecha 30%`, [[MANUAL_SKIP]]],
-    tp2:    [`Preço do <b>TP2</b>? Fecha mais 50%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
-    tp3:    [`Preço do <b>TP3</b>? Fecha o resto`, [[MANUAL_SKIP]]],
+    tp2:    [`Preço do <b>TP2</b>? Fecha mais 40%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
+    tp3:    [`Preço do <b>TP3</b>? Fecha os 30% que restam <i>(ou 15%, se definires TP4)</i>`, [[MANUAL_SKIP]]],
+    tp4:    [`Preço do <b>TP4</b>? Fecha os últimos 15% <i>(se saltares, o TP3 fecha o resto)</i>`, [[MANUAL_SKIP]]],
     sl:     [`Preço do <b>SL</b>? <i>(${bad} da entrada)</i>`, [[MANUAL_SKIP]]],
   }[step];
   pendingInput.set(chatId, { kind: "manual", w, step, expires: Date.now() + PENDING_INPUT_TTL_MS });
@@ -2002,7 +2003,7 @@ async function handleManualInput(pend, text, chatId) {
       const isTp = step !== "sl", up = (w.action === "buy") === isTp;
       const prev = isTp && w.tps.length ? w.tps.at(-1) : await manualRef(w);
       if (up ? v <= prev : v >= prev) throw new Error(`o ${step.toUpperCase()} tem de ficar ${up ? "acima" : "abaixo"} ${isTp && w.tps.length ? `do TP${w.tps.length}` : "da entrada"} ($${formatPrice(prev, w.symbol)})`);
-      if (isTp) { w.tps.push(v); w.tpsDone = w.tps.length === MANUAL_TP_SPLIT.length; }
+      if (isTp) { w.tps.push(v); w.tpsDone = w.tps.length === MANUAL_TP_MAX; }
       else w.sl = v;
     }
   } catch (e) { error = e.message; }
@@ -2036,11 +2037,16 @@ async function handleManualOrder(text, chatId) {
   }
 }
 
-// ── TPs escalonados (tp1/tp2/tp3) ────────────────────────────────────────────
-// TP1 fecha 30% da posição, TP2 mais 50%, TP3 o resto. A BingX só aceita UM TP anexado à
+// ── TPs escalonados (tp1/tp2/tp3/tp4) ────────────────────────────────────────
+// TP1 fecha 30% da posição, TP2 mais 40%, TP3 o resto (30%). Havendo TP4, o TP3 fecha 15%
+// e o TP4 o resto (15%). O TP1 e o TP2 são iguais nos dois casos: são perguntados antes de
+// se saber se há TP4. A BingX só aceita UM TP anexado à
 // ordem de entrada, por isso estes são ordens próprias, enviadas depois de a entrada
 // encher: logo a seguir no market; pelo checkManualTps quando uma limit/stop encher.
-const MANUAL_TP_SPLIT = [0.3, 0.5, 0.2];
+const MANUAL_TP_MAX = 4;
+const manualTpSplit = n => n >= 4 ? [0.3, 0.4, 0.15, 0.15] : [0.3, 0.4, 0.3];
+// O último de 3 ou de 4 fecha tudo o que sobra; com só TP1/TP2 fica uma parte sem TP.
+const isRestTp = (i, n) => i === n - 1 && i === manualTpSplit(n).length - 1;
 const MANUAL_TPS_FILE = path.join(DATA_DIR, "manual-tps.json");
 let manualTps = [];   // [{ orderId, sym, side, tps, chatId, misses, placing }]
 
@@ -2053,15 +2059,15 @@ function saveManualTps() {
   catch (e) { console.log(`  ⚠️  manual-tps: não gravado (${e.message})`); }
 }
 
-// Quantidade de cada TP. Arredonda o ACUMULADO (30%, 80%), para os arredondamentos não se
-// somarem; o TP3 leva tudo o que sobra.
+// Quantidade de cada TP. Arredonda o ACUMULADO (30%, 70%), para os arredondamentos não se
+// somarem; o último (TP3, ou TP4 se houver) leva tudo o que sobra.
 function splitTpQty(qty, n, qtyStep) {
   const floor = x => Math.floor(x / qtyStep + 1e-9) * qtyStep;
   const out = [];
   let frac = 0, used = 0;
   for (let i = 0; i < n; i++) {
-    frac += MANUAL_TP_SPLIT[i];
-    const upTo = i === MANUAL_TP_SPLIT.length - 1 ? qty : floor(qty * frac);
+    frac += manualTpSplit(n)[i];
+    const upTo = isRestTp(i, n) ? qty : floor(qty * frac);
     out.push(upTo - used);
     used = upTo;
   }
@@ -2087,9 +2093,9 @@ async function placeManualTps(sym, side, tps, executed, { single = false } = {})
   let failed = false;
   for (let i = 0; i < tps.length; i++) {
     const price = roundToTick(tps[i], tickSize);
-    // O TP3 fecha a posição inteira (closePosition) — a não ser que ela já tivesse mais do
+    // O último TP fecha a posição inteira (closePosition) — a não ser que ela já tivesse mais do
     // que esta entrada: aí só fecha a parte desta.
-    const whole = (single || i === MANUAL_TP_SPLIT.length - 1) && pos.size <= qty * 1.0001;
+    const whole = (single || isRestTp(i, tps.length)) && pos.size <= qty * 1.0001;
     const q     = (whole ? pos.size : parts[i]).toFixed(decimals);
     const label = `TP${single ? "" : i + 1} $${formatPrice(tps[i], sym)} (${parts[i].toFixed(decimals)})`;
     if (!(parts[i] > 0)) { lines.push(`❌ ${label}: quantidade abaixo do mínimo`); failed = true; continue; }
@@ -2110,7 +2116,7 @@ async function placeManualTps(sym, side, tps, executed, { single = false } = {})
 
 // ─── /prot3 — SL e TPs de uma posição que já está aberta ─────────────────────
 // Para posições abertas na app (ou por um alerta), que não passaram pelo /buy3. Define ou
-// substitui o SL e os TPs (tp1/tp2/tp3 = 30%, mais 50%, o resto; ou um tp que fecha tudo).
+// substitui o SL e os TPs (tp1 a tp4, com a divisão do manualTpSplit; ou um tp que fecha tudo).
 // O que não for indicado fica como está. Pede confirmação, como o /buy3.
 const protOrders = new Map();   // código → { w, chatId, expires, size }
 const PROT_KEEP_TP = "Manter TPs", PROT_DEL_TP = "Remover TPs", PROT_KEEP_SL = "Manter SL", PROT_DEL_SL = "Remover SL";
@@ -2167,7 +2173,7 @@ async function protPreview(w, chatId) {
   };
   const { qtyStep } = await getInstrumentInfo(w.sym);
   const newTps = w.tpMode !== "set" ? [] : w.tp ? [{ price: w.tp, qty: 0 }]
-    : splitTpQty(pos.size, w.tps.length, qtyStep).map((q, i) => ({ price: w.tps[i], qty: i === MANUAL_TP_SPLIT.length - 1 ? 0 : q }));
+    : splitTpQty(pos.size, w.tps.length, qtyStep).map((q, i) => ({ price: w.tps[i], qty: isRestTp(i, w.tps.length) ? 0 : q }));
   const left = w.tpMode === "set" && !w.tp ? pos.size - splitTpQty(pos.size, w.tps.length, qtyStep).reduce((a, b) => a + b, 0) : 0;
 
   const changes = [];
@@ -2262,8 +2268,9 @@ async function askProtStep(w, chatId, error = "") {
   const isLong = w.side === "Buy", px = v => `$${formatPrice(v, w.sym)}`;
   const Q = {
     tp1: [`Preço do <b>TP1</b>? Fecha 30%`, cur.length ? [[PROT_KEEP_TP, PROT_DEL_TP]] : [[MANUAL_SKIP]]],
-    tp2: [`Preço do <b>TP2</b>? Fecha mais 50%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
-    tp3: [`Preço do <b>TP3</b>? Fecha o resto`, [[MANUAL_SKIP]]],
+    tp2: [`Preço do <b>TP2</b>? Fecha mais 40%`, [[MANUAL_TP_ALL, MANUAL_SKIP]]],
+    tp3: [`Preço do <b>TP3</b>? Fecha os 30% que restam <i>(ou 15%, se definires TP4)</i>`, [[MANUAL_SKIP]]],
+    tp4: [`Preço do <b>TP4</b>? Fecha os últimos 15% <i>(se saltares, o TP3 fecha o resto)</i>`, [[MANUAL_SKIP]]],
     sl:  [`Preço do <b>SL</b>? <i>(${isLong ? "abaixo" : "acima"} do preço atual)</i>`, pos.stopLoss > 0 ? [[PROT_KEEP_SL, PROT_DEL_SL]] : [[MANUAL_SKIP]]],
   }[step];
   pendingInput.set(chatId, { kind: "prot", w, step, expires: Date.now() + PENDING_INPUT_TTL_MS });
@@ -2294,7 +2301,7 @@ async function handleProtInput(pend, text, chatId) {
       const v = manualNum(t, step.toUpperCase()), isLong = w.side === "Buy";
       const prev = w.tps.length ? w.tps.at(-1) : (await protPosition(w)).markPrice;
       if (isLong ? v <= prev : v >= prev) throw new Error(`o ${step.toUpperCase()} tem de ficar ${isLong ? "acima" : "abaixo"} ${w.tps.length ? `do TP${w.tps.length}` : "do preço atual"} ($${formatPrice(prev, w.sym)})`);
-      w.tps.push(v); w.tpMode = "set"; w.tpsDone = w.tps.length === MANUAL_TP_SPLIT.length;
+      w.tps.push(v); w.tpMode = "set"; w.tpsDone = w.tps.length === MANUAL_TP_MAX;
     }
   } catch (e) { error = e.message; }
   try { await askProtStep(w, chatId, error); }
@@ -2302,8 +2309,8 @@ async function handleProtInput(pend, text, chatId) {
 }
 
 // /prot3                                  → menu com as posições abertas
-// /prot3 SYMBOL [long|short]              → pergunta TP1, TP2, TP3 e SL
-// /prot3 SYMBOL [long|short] tp1 P tp2 P tp3 P sl P | tp P | tp off | sl off → resumo direto
+// /prot3 SYMBOL [long|short]              → pergunta TP1, TP2, TP3, TP4 e SL
+// /prot3 SYMBOL [long|short] tp1 P tp2 P tp3 P tp4 P sl P | tp P | tp off | sl off → resumo direto
 async function handleProt(text, chatId) {
   const parts = String(text || "").trim().split(/\s+/);
   if (CONFIG.paperTrading) { await sendTelegram(`📋 <b>Bot v3</b> — /prot3 só funciona em modo LIVE (atual: paper)`, chatId); return; }
@@ -2329,7 +2336,7 @@ async function handleProt(text, chatId) {
     if (!pos) return;
     const w = { sym, side: pos.side, tps: [], tp: null, tpMode: null, tpsDone: false, slMode: null, sl: null };
     if (!rest.length) {
-      if (!chatId) throw new Error("por HTTP só com os valores: /prot3 PAR [long|short] tp1 P tp2 P tp3 P sl P");
+      if (!chatId) throw new Error("por HTTP só com os valores: /prot3 PAR [long|short] tp1 P tp2 P tp3 P tp4 P sl P");
       await askProtStep(w, chatId);
       return;
     }
@@ -2338,9 +2345,9 @@ async function handleProt(text, chatId) {
       if (v === undefined) throw new Error(`falta o valor de ${k}`);
       const off = /^(off|0|remover)$/i.test(v);
       if (k === "sl") { if (w.slMode) throw new Error("sl repetido"); if (off) w.slMode = "remove"; else { w.sl = manualNum(v, "SL"); w.slMode = "set"; } }
-      else if (k === "tp") { if (w.tpMode) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois"); if (off) w.tpMode = "remove"; else { w.tp = manualNum(v, "TP"); w.tpMode = "set"; } }
-      else if (/^tp[123]$/.test(k)) {
-        if (w.tp || w.tpMode === "remove") throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3, não os dois");
+      else if (k === "tp") { if (w.tpMode) throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3/tp4, não os dois"); if (off) w.tpMode = "remove"; else { w.tp = manualNum(v, "TP"); w.tpMode = "set"; } }
+      else if (/^tp[1-4]$/.test(k)) {
+        if (w.tp || w.tpMode === "remove") throw new Error("usa tp (fecha tudo) ou tp1/tp2/tp3/tp4, não os dois");
         const n = +k[2] - 1;
         if (w.tps[n]) throw new Error(`${k} repetido`);
         w.tps[n] = manualNum(v, k.toUpperCase()); w.tpMode = "set";
@@ -2351,7 +2358,7 @@ async function handleProt(text, chatId) {
     await protPreview(w, chatId);
   } catch (e) {
     await sendTelegram(`⚠️ <b>/prot3</b> — ${e.message.includes("<code>") ? e.message : escHtml(e.message)}\n\n` +
-      `<code>/prot3</code> — escolhe a posição e responde às perguntas\n<code>/prot3 BTCUSDT tp1 P tp2 P tp3 P sl P</code>\n<code>/prot3 BTCUSDT tp P</code> (um TP, fecha tudo) · <code>tp off</code> · <code>sl off</code>\n` +
+      `<code>/prot3</code> — escolhe a posição e responde às perguntas\n<code>/prot3 BTCUSDT tp1 P tp2 P tp3 P tp4 P sl P</code>\n<code>/prot3 BTCUSDT tp P</code> (um TP, fecha tudo) · <code>tp off</code> · <code>sl off</code>\n` +
       `<i>O que não indicares fica como está. Com LONG e SHORT no mesmo par, junta long ou short a seguir ao par.</i>`, chatId);
   }
 }
