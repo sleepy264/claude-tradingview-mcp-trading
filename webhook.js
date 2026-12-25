@@ -242,6 +242,10 @@ const CONFIG = {
   // o preço (1 = sem limite). Trava saltos de uma só vez como o do BTC 22-11 (56 092 →
   // 58 267 num tick). Simulação de 121 trades: neutro (−48, sem os 2+2 extremos −9).
   trailMaxStepFrac:       parseFloat(process.env.TRAIL_MAX_STEP_FRAC || "0.5"),
+  // O SL novo nunca fica a menos de X USDT do PnL líquido de fechar agora: a diferença
+  // entre sair ao preço atual e sair no SL (as duas com comissões) é sempre ≥ X. Se o
+  // ratchet quiser ir mais perto, fica nesse limite. 0 = sem limite.
+  trailMinGapUsd:         parseFloat(process.env.TRAIL_MIN_GAP_USD   || "10"),
   // Guardas de posição manual. Em 60 dias (set–nov 2026) 15 viagens perderam $11 786 e
   // as outras 241 ganharam $3 621; as 15 tinham stop durante 0–2% do tempo, e 12 das 13
   // liquidações nunca tiveram stop. Todas as guardas de risco do bot viviam no caminho
@@ -2901,6 +2905,24 @@ async function ratchetStops(positions) {
         if (isLong ? desiredNum > lim : desiredNum < lim) { desiredNum = lim; stepCapped = true; }
       }
 
+      // Folga mínima em dinheiro: entre fechar agora e sair no SL ficam sempre ≥ X USDT.
+      // Por cada unidade de preço, a diferença líquida é qty × (1 − taker) num long e
+      // qty × (1 + taker) num short (a saída no SL paga a comissão sobre outro preço).
+      let gapCapped = false;
+      if (CONFIG.trailMinGapUsd > 0 && p.size > 0) {
+        const { taker } = await getCommissionRates();
+        const tk  = Number.isFinite(taker) ? taker : 0.0005;
+        const per = p.size * (isLong ? 1 - tk : 1 + tk);
+        const lim = isLong ? p.markPrice - CONFIG.trailMinGapUsd / per : p.markPrice + CONFIG.trailMinGapUsd / per;
+        if (isLong ? desiredNum > lim : desiredNum < lim) {
+          desiredNum = lim; gapCapped = true;
+          if (isLong ? desiredNum <= p.stopLoss : desiredNum >= p.stopLoss) {
+            console.log(`  ⏸ Ratchet ${key}: o SL ficaria a menos de $${CONFIG.trailMinGapUsd} do PnL atual — stop mantido em ${p.stopLoss}`);
+            return;
+          }
+        }
+      }
+
       // O stop tem de ficar do lado protetor do preço atual. Com a marca de água
       // guardada o preço pode estar longe dela (retracção, reinício depois de um
       // extremo), e extremo ± distância cairia do lado errado do mercado — um stop que
@@ -2955,6 +2977,7 @@ async function ratchetStops(positions) {
         : phase === "toBe" ? `⏩ A caminho do break-even — chega lá com +${CONFIG.trailBeAtr} × ATR a favor`
         : locked ? `🔒 Stop já em lucro — ganho travado` : `Ainda do lado da perda (falta $${Math.abs(rec.sl - p.avgPrice).toFixed(8).replace(/\.?0+$/, "")} para breakeven)`) +
         (stepCapped ? `\n🐢 Passo limitado a ${Math.round(K * 100)}% da distância ao preço` : "") +
+        (gapCapped ? `\n💵 Parou a $${CONFIG.trailMinGapUsd} do PnL atual (folga mínima)` : "") +
         valTxt + partTxt
       );
     } catch (e) {
@@ -5741,7 +5764,7 @@ app.listen(PORT, () => {
   console.log(`  Auto-commit: ${CONFIG.autoCommitGainPct > 0 ? `encaixa quando PnL ≥ ${CONFIG.autoCommitGainPct}% da margem` : CONFIG.autoCommitGainUSD > 0 ? `encaixa quando PnL ≥ $${CONFIG.autoCommitGainUSD}` : "desativado (AUTO_COMMIT_GAIN_PCT ou _USD para ativar)"} | verifica a cada ${CONFIG.positionPollMs / 1000}s (POSITION_POLL_MS)`);
   console.log(`  /target3  : encaixe condicional por posição (fecha + re-entrada quando PnL ≥ X) | mesmo poller`);
   console.log(`  Guardas   : ${CONFIG.guardEnabled ? `posição sem stop há ${CONFIG.guardNakedMinutes} min (repete a cada ${CONFIG.guardRepeatMinutes} min) | tecto de perda ${CONFIG.guardMaxLossPct > 0 ? `${+(CONFIG.guardMaxLossPct * 100).toFixed(2)}% do notional, máx ` : ""}$${CONFIG.guardMaxLossUsd} | reforço em perda | liquidação a ${CONFIG.guardLiqWarn * 100}%/${CONFIG.guardLiqCrit * 100}% | ${CONFIG.guardAutoStop ? "COLOCA o stop do tecto" : "só avisa"}` : "desativadas (GUARD_ENABLED=false)"}`);
-  console.log(`  Ratchet SL: ${CONFIG.trailRatchetEnabled ? `acompanha o lucro movendo o SL (nunca recua) a cada ${CONFIG.positionPollMs / 1000}s | só com a posição em lucro${CONFIG.trailRatchetActivatePct > 0 ? ` (+${(CONFIG.trailRatchetActivatePct * 100).toFixed(2)}% além da entrada)` : ""} | até ao break-even com +${CONFIG.trailBeAtr} ATR a favor${CONFIG.trailBeGapAtr > 0 ? ` (folga mín ${CONFIG.trailBeGapAtr} ATR ao melhor preço)` : ""}, depois a ${CONFIG.trailRatchetAtr} ATR do melhor preço | só com novo melhor preço, ATR fixo por entrada | SL editado na app: mantém a distância escolhida | passo máx ${CONFIG.trailMaxStepFrac > 0 && CONFIG.trailMaxStepFrac < 1 ? `${Math.round(CONFIG.trailMaxStepFrac * 100)}% da distância ao preço` : "sem limite"} | passo mín ${CONFIG.trailRatchetMinStepAtr} × ATR(${CONFIG.atrPeriod}, ${CONFIG.candleInterval}m), sem ATR ${(CONFIG.trailRatchetMinStepPct * 100).toFixed(0)}% da distância | não cria SL onde não existe` : "desativado (TRAIL_RATCHET_ENABLED=true para ativar)"}`);
+  console.log(`  Ratchet SL: ${CONFIG.trailRatchetEnabled ? `acompanha o lucro movendo o SL (nunca recua) a cada ${CONFIG.positionPollMs / 1000}s | só com a posição em lucro${CONFIG.trailRatchetActivatePct > 0 ? ` (+${(CONFIG.trailRatchetActivatePct * 100).toFixed(2)}% além da entrada)` : ""} | até ao break-even com +${CONFIG.trailBeAtr} ATR a favor${CONFIG.trailBeGapAtr > 0 ? ` (folga mín ${CONFIG.trailBeGapAtr} ATR ao melhor preço)` : ""}, depois a ${CONFIG.trailRatchetAtr} ATR do melhor preço | só com novo melhor preço, ATR fixo por entrada | SL editado na app: mantém a distância escolhida | passo máx ${CONFIG.trailMaxStepFrac > 0 && CONFIG.trailMaxStepFrac < 1 ? `${Math.round(CONFIG.trailMaxStepFrac * 100)}% da distância ao preço` : "sem limite"} | folga mín ${CONFIG.trailMinGapUsd > 0 ? `${CONFIG.trailMinGapUsd} ao PnL atual` : "sem"} | passo mín ${CONFIG.trailRatchetMinStepAtr} × ATR(${CONFIG.atrPeriod}, ${CONFIG.candleInterval}m), sem ATR ${(CONFIG.trailRatchetMinStepPct * 100).toFixed(0)}% da distância | não cria SL onde não existe` : "desativado (TRAIL_RATCHET_ENABLED=true para ativar)"}`);
   console.log(`  Chase     : ${CONFIG.commitChaseEnabled ? `reajusta a limite de re-entrada a cada ${CONFIG.commitChaseIntervalMs / 1000}s (${(CONFIG.commitChaseStepPct * 100).toFixed(0)}% do que falta, máx ${CONFIG.commitChaseMaxSteps} passos, cede no máx ${(CONFIG.commitChaseMaxPct * 100).toFixed(0)}% do pullback)` : "desativado (COMMIT_CHASE_ENABLED=true para ativar)"}`);
   console.log(`  Endpoint : POST /webhook`);
   console.log(`  Payload  : { "secret":"...", "action":"buy|sell", "symbol":"BTCUSDT", "price":75000, "sl":74000 (opcional), "atr":0.5 (opcional) }`);
